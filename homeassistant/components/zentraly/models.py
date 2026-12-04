@@ -2,6 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from zentraly import ZentralyApi, ZentralyDevice as LibraryDevice
 
@@ -11,12 +12,16 @@ from homeassistant.helpers.device_registry import DeviceInfo
 
 from .const import DOMAIN
 
+if TYPE_CHECKING:
+    from .coordinator import ZentralyUpdateCoordinator
+
 
 @dataclass(slots=True)
 class ZentralyDevice(LibraryDevice):
     """Adapt a library device to Home Assistant's device registry."""
 
     via_device_id: str | None = None
+    coordinator: ZentralyUpdateCoordinator | None = field(default=None, repr=False)
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -44,13 +49,13 @@ class ZentralyDevice(LibraryDevice):
         )
 
         if self.firmware_version is not None:
-            device_info["sw_version"] = self.firmware_version
+            device_info.sw_version = self.firmware_version
 
         if self.hardware_version is not None:
-            device_info["hw_version"] = self.hardware_version
+            device_info.hw_version = self.hardware_version
 
         if self.via_device_id is not None:
-            device_info["via_device_id"] = self.via_device_id
+            device_info.via_device_id = self.via_device_id
 
         return device_info
 

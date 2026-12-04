@@ -2,8 +2,9 @@
 
 from contextlib import nullcontext
 from datetime import datetime
+from functools import partial
 import logging
-from typing import Any, assert_never, override
+from typing import Any, override
 
 from zentraly import NumberCapability, ZentralyApiError, ZentralyNumberApi
 
@@ -18,15 +19,14 @@ from homeassistant.const import (
 )
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 
 from .actions import translate_action_errors
-from .const import DOMAIN, SCAN_INTERVAL as DEFAULT_SCAN_INTERVAL
+from .const import DOMAIN
+from .coordinator import ZentralyUpdateCoordinator
+from .entity import ZentralyEntity, get_platform_api, read_api_value
 from .models import ZentralyConfigEntry, ZentralyDevice
-
-SCAN_INTERVAL = DEFAULT_SCAN_INTERVAL
 
 PARALLEL_UPDATES = 1
 
@@ -49,15 +49,51 @@ _CONFIG_CAPABILITIES = frozenset(
 )
 
 
+_READ_METHODS = {
+    NumberCapability.TIMER: "async_get_timer",
+    NumberCapability.TIMER_OFF: "async_get_timer_off",
+    NumberCapability.AWAY_TEMPERATURE: "async_get_away_temperature",
+    NumberCapability.TEMPERATURE_OFFSET: "async_get_temperature_offset",
+    NumberCapability.DISPLAY_BRIGHTNESS: "async_get_display_brightness",
+    NumberCapability.BOILER_IGNITION_DELAY: "async_get_boiler_ignition_delay",
+    NumberCapability.BOILER_SHUTDOWN_DELAY: "async_get_boiler_shutdown_delay",
+    NumberCapability.HIGH_VOLTAGE_LIMIT: "async_get_high_voltage_limit",
+    NumberCapability.LOW_VOLTAGE_LIMIT: "async_get_low_voltage_limit",
+    NumberCapability.HIGH_POWER_LIMIT: "async_get_high_power_limit",
+}
+
+
+def prepare_coordinator(
+    device: ZentralyDevice, coordinator: ZentralyUpdateCoordinator
+) -> None:
+    """Prepare public APIs and readers before the corresponding entities load."""
+    for endpoint in device.channel_endpoints:
+        api = coordinator.add_api(
+            ZentralyNumberApi,
+            ZentralyNumberApi(device, endpoint=endpoint),
+            endpoint=endpoint,
+        )
+        for capability, method in _READ_METHODS.items():
+            if api.supports(capability):
+                coordinator.add_reader(
+                    capability,
+                    getattr(api, method),
+                    endpoint=endpoint,
+                )
+
+
 def _create_number_entities(
     device: ZentralyDevice,
 ) -> list[ZentralyNumber]:
     """Create number entities supported by a Zentraly device."""
 
+    if not any(device.supports(capability) for capability in NumberCapability):
+        return []
+
     entities: list[ZentralyNumber] = []
     endpoints = device.channel_endpoints
     for endpoint in endpoints:
-        number_api = ZentralyNumberApi(device, endpoint=endpoint)
+        number_api = get_platform_api(device, ZentralyNumberApi, endpoint=endpoint)
         entities.extend(
             ZentralyNumber(
                 device=device,
@@ -101,7 +137,7 @@ async def async_setup_entry(
         )
 
 
-class ZentralyNumber(NumberEntity):
+class ZentralyNumber(ZentralyEntity, NumberEntity):
     """Representation of a Zentraly number."""
 
     _attr_has_entity_name = True
@@ -125,6 +161,15 @@ class ZentralyNumber(NumberEntity):
         self._cancel_timer_write: CALLBACK_TYPE | None = None
         self._pending_timer_value: float | None = None
         self._timer_generation = 0
+
+        super().__init__(
+            device,
+            {capability: partial(read_api_value, number_api, _READ_METHODS[capability])}
+            if capability in _READ_METHODS
+            else {},
+            endpoint=self._endpoint,
+            api=number_api,
+        )
 
         self._attr_unique_id = f"{device.device_id}_{capability.value}"
         self._attr_translation_key = capability.value
@@ -172,23 +217,16 @@ class ZentralyNumber(NumberEntity):
             self._attr_native_unit_of_measurement = UnitOfPower.WATT
 
     @override
+    async def async_update(self) -> None:
+        """Keep pending timer selections until their debounced write finishes."""
+        if self._pending_timer_value is None:
+            await super().async_update()
+
+    @override
     async def async_added_to_hass(self) -> None:
-        """Register Zentraly listeners and periodic state refresh."""
-
+        """Release a pending timer write when its entity is removed."""
         await super().async_added_to_hass()
-
-        self.async_on_remove(self._device.add_state_listener(self._handle_device_state))
-
-        self.async_on_remove(
-            self._device.add_connection_state_listener(self._handle_connection_state)
-        )
-
-        self.async_on_remove(
-            self._number_api.add_state_listener(self._handle_state_update)
-        )
-
         self.async_on_remove(self._cancel_pending_timer_write)
-        self.async_schedule_update_ha_state(force_refresh=True)
 
     def _cancel_pending_timer_write(self) -> None:
         """Cancel a pending timer write."""
@@ -200,6 +238,8 @@ class ZentralyNumber(NumberEntity):
             self._cancel_timer_write = None
 
         self._pending_timer_value = None
+        if hasattr(self, "coordinator"):
+            self.coordinator.suspend_read(self._endpoint, self._capability, False)
 
     async def _async_write_pending_timer(
         self,
@@ -218,6 +258,7 @@ class ZentralyNumber(NumberEntity):
             return
 
         generation = self._timer_generation
+        await self._async_wait_for_refresh()
         async with self.parallel_updates or nullcontext():
             if generation != self._timer_generation or not self._device.connected:
                 return
@@ -235,9 +276,12 @@ class ZentralyNumber(NumberEntity):
             if generation != self._timer_generation:
                 return
 
+            if hasattr(self, "coordinator"):
+                self.coordinator.suspend_read(self._endpoint, self._capability, False)
             if success:
                 if state_version == self._state_version:
                     self._attr_native_value = value
+                    self._update_confirmed({self._capability: value})
                     self.async_write_ha_state()
                 return
 
@@ -246,46 +290,18 @@ class ZentralyNumber(NumberEntity):
 
     @property
     @override
-    def should_poll(self) -> bool:
-        """Use Home Assistant polling only when the device permits it."""
-        return self._device.supports_periodic_polling
-
-    @property
-    @override
     def available(self) -> bool:
         """Return availability independently of a missing attribute value."""
-        return (
-            self._device.available
-            and self._device.connected
-            and self._device.capability_enabled(
-                self._capability, endpoint=self._endpoint
-            )
+        return super().available and self._device.capability_enabled(
+            self._capability, endpoint=self._endpoint
         )
 
     def _handle_device_state(self) -> None:
         """Invalidate reads when shared availability changes."""
         if not self.available:
             self._state_version += 1
-        self.async_write_ha_state()
 
-    def _handle_connection_state(
-        self,
-        connected: bool,
-    ) -> None:
-        """Handle Zentraly connection-state changes."""
-
-        self._attr_available = connected
-        self._state_version += 1
-
-        if not connected:
-            if self._capability is NumberCapability.TIMER:
-                self._cancel_pending_timer_write()
-
-            self.async_write_ha_state()
-            return
-
-        self.async_schedule_update_ha_state(force_refresh=True)
-
+    @override
     def _handle_state_update(
         self,
         updates: dict[NumberCapability, Any],
@@ -302,74 +318,16 @@ class ZentralyNumber(NumberEntity):
             return
 
         value = updates[self._capability]
+        if value is None:
+            self._state_version += 1
+            self._attr_native_value = None
+            return
 
         if not isinstance(value, int | float):
             return
 
         self._state_version += 1
         self._attr_native_value = float(value)
-        self.async_write_ha_state()
-
-    async def async_update(self) -> None:
-        """Update number state from the Zentraly device."""
-
-        await self._device.async_refresh_dependencies(
-            self._capability, endpoint=self._endpoint
-        )
-
-        self._attr_available = self._device.connected
-
-        if not self._device.connected:
-            return
-
-        if (
-            self._capability is NumberCapability.TIMER
-            and self._pending_timer_value is not None
-        ):
-            return
-
-        state_version = self._state_version
-        value: float | None
-
-        if self._capability is NumberCapability.TIMER:
-            generation = self._timer_generation
-            value = await self._number_api.async_get_timer()
-
-            if generation != self._timer_generation:
-                return
-
-        elif self._capability is NumberCapability.TIMER_OFF:
-            value = await self._number_api.async_get_timer_off()
-
-        elif self._capability is NumberCapability.AWAY_TEMPERATURE:
-            value = await self._number_api.async_get_away_temperature()
-
-        elif self._capability is NumberCapability.TEMPERATURE_OFFSET:
-            value = await self._number_api.async_get_temperature_offset()
-
-        elif self._capability is NumberCapability.DISPLAY_BRIGHTNESS:
-            value = await self._number_api.async_get_display_brightness()
-
-        elif self._capability is NumberCapability.BOILER_IGNITION_DELAY:
-            value = await self._number_api.async_get_boiler_ignition_delay()
-
-        elif self._capability is NumberCapability.BOILER_SHUTDOWN_DELAY:
-            value = await self._number_api.async_get_boiler_shutdown_delay()
-
-        elif self._capability is NumberCapability.HIGH_VOLTAGE_LIMIT:
-            value = await self._number_api.async_get_high_voltage_limit()
-
-        elif self._capability is NumberCapability.LOW_VOLTAGE_LIMIT:
-            value = await self._number_api.async_get_low_voltage_limit()
-
-        elif self._capability is NumberCapability.HIGH_POWER_LIMIT:
-            value = await self._number_api.async_get_high_power_limit()
-
-        else:
-            assert_never(self._capability)
-
-        if state_version == self._state_version:
-            self._attr_native_value = value
 
     @override
     @translate_action_errors
@@ -379,6 +337,7 @@ class ZentralyNumber(NumberEntity):
     ) -> None:
         """Set the Zentraly number value."""
 
+        await self._async_wait_for_refresh()
         if not self._device.connected:
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="cannot_connect"
@@ -388,6 +347,8 @@ class ZentralyNumber(NumberEntity):
             self._cancel_pending_timer_write()
 
             self._pending_timer_value = value
+            if hasattr(self, "coordinator"):
+                self.coordinator.suspend_read(self._endpoint, self._capability, True)
             self._attr_native_value = value
             self.async_write_ha_state()
 
@@ -439,11 +400,5 @@ class ZentralyNumber(NumberEntity):
             )
 
         self._attr_native_value = value
+        self._update_confirmed({self._capability: value})
         self.async_write_ha_state()
-
-    @property
-    @override
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-
-        return self._device.device_info

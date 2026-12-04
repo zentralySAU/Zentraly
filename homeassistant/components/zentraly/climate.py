@@ -1,6 +1,6 @@
 """Climate platform for Zentraly."""
 
-import asyncio
+from functools import partial
 from typing import Any, override
 
 from zentraly import ClimateCapability, ClimateOperationMode, ZentralyClimateApi
@@ -17,14 +17,13 @@ from homeassistant.components.climate import (
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .actions import translate_action_errors
-from .const import DOMAIN, SCAN_INTERVAL as DEFAULT_SCAN_INTERVAL
+from .const import DOMAIN
+from .coordinator import ZentralyUpdateCoordinator
+from .entity import ZentralyEntity, get_platform_api, read_api_value
 from .models import ZentralyConfigEntry, ZentralyDevice
-
-SCAN_INTERVAL = DEFAULT_SCAN_INTERVAL
 
 PARALLEL_UPDATES = 1
 
@@ -59,10 +58,27 @@ async def async_setup_entry(
         )
 
 
-class ZentralyClimate(ClimateEntity):
-    """Representation of a Zentraly thermostat."""
+_READ_METHODS = {
+    ClimateCapability.LOCAL_TEMPERATURE: "async_get_current_temperature",
+    ClimateCapability.TARGET_TEMPERATURE: "async_get_target_temperature",
+    ClimateCapability.OPERATION_MODE: "async_get_operation_mode",
+    ClimateCapability.HEAT_DEMAND: "async_get_heat_demand",
+    ClimateCapability.HUMIDITY: "async_get_humidity",
+}
 
-    _attr_has_entity_name = True
+
+def prepare_coordinator(
+    device: ZentralyDevice, coordinator: ZentralyUpdateCoordinator
+) -> None:
+    """Prepare supported climate reads without creating a climate entity."""
+    api = coordinator.add_api(ZentralyClimateApi, ZentralyClimateApi(device))
+    for capability, method in _READ_METHODS.items():
+        if api.supports(capability):
+            coordinator.add_reader(capability, getattr(api, method))
+
+
+class ZentralyClimate(ZentralyEntity, ClimateEntity):
+    """Representation of a Zentraly thermostat."""
 
     def __init__(
         self,
@@ -72,8 +88,13 @@ class ZentralyClimate(ClimateEntity):
     ) -> None:
         """Initialize the thermostat."""
 
-        self._device = device
-        self._climate_api = climate_api or ZentralyClimateApi(device)
+        self._climate_api = climate_api or get_platform_api(device, ZentralyClimateApi)
+        readers = {
+            capability: partial(read_api_value, self._climate_api, method)
+            for capability, method in _READ_METHODS.items()
+            if self._climate_api.supports(capability)
+        }
+        super().__init__(device, readers, api=self._climate_api)
         self._configuration = self._climate_api.configuration
 
         self._attr_unique_id = device.device_id
@@ -93,108 +114,66 @@ class ZentralyClimate(ClimateEntity):
         self._attr_preset_mode = PRESET_NONE
 
         self._heat_demand: bool | None = None
-        self._report_versions: dict[ClimateCapability, int] = {}
-
         self._configure_features()
-
-    @override
-    async def async_added_to_hass(self) -> None:
-        """Register Zentraly listeners and periodic state refresh."""
-
-        await super().async_added_to_hass()
-
-        self.async_on_remove(self._device.add_state_listener(self.async_write_ha_state))
-
-        self.async_on_remove(
-            self._device.add_connection_state_listener(self._handle_connection_state)
-        )
-
-        self.async_on_remove(
-            self._climate_api.add_state_listener(self._handle_state_update)
-        )
-
-        self.async_schedule_update_ha_state(force_refresh=True)
+        if device.coordinator is not None:
+            self._handle_state_update(
+                {
+                    capability: value
+                    for (endpoint, capability), value in device.coordinator.data.items()
+                    if endpoint == 1
+                }
+            )
 
     @property
     @override
     def target_temperature_step(self) -> float:
-        """Offer whole Fahrenheit steps while writing native Celsius steps."""
-        if self.hass.config.units.temperature_unit is UnitOfTemperature.FAHRENHEIT:
-            return 1
+        """Return the display step without changing native Celsius writes."""
+        if self.hass.config.units.temperature_unit == UnitOfTemperature.FAHRENHEIT:
+            return 1.0
         return self._configuration.temperature_step
 
-    @property
     @override
-    def should_poll(self) -> bool:
-        """Use Home Assistant polling only when the device permits it."""
-        return self._device.supports_periodic_polling
-
-    @property
-    @override
-    def available(self) -> bool:
-        """Return availability independently of a missing attribute value."""
-        return self._device.available and self._device.connected
-
-    def _handle_connection_state(
-        self,
-        connected: bool,
-    ) -> None:
-        """Handle Zentraly connection-state changes."""
-
-        if not connected:
-            self.async_write_ha_state()
-            return
-
-        self.async_schedule_update_ha_state(force_refresh=True)
-
     def _handle_state_update(
         self,
-        updates: dict[ClimateCapability, Any],
+        updates: dict[object, Any],
     ) -> None:
         """Handle state updates received from Zentraly reports."""
 
         if ClimateCapability.LOCAL_TEMPERATURE in updates:
             value = updates[ClimateCapability.LOCAL_TEMPERATURE]
 
-            if isinstance(value, int | float):
-                self._attr_native_current_temperature = float(value)
-                self._record_report(ClimateCapability.LOCAL_TEMPERATURE)
+            if value is None or isinstance(value, int | float):
+                self._attr_native_current_temperature = (
+                    None if value is None else float(value)
+                )
 
         if ClimateCapability.TARGET_TEMPERATURE in updates:
             value = updates[ClimateCapability.TARGET_TEMPERATURE]
 
-            if isinstance(value, int | float):
-                self._attr_native_target_temperature = float(value)
-                self._record_report(ClimateCapability.TARGET_TEMPERATURE)
+            if value is None or isinstance(value, int | float):
+                self._attr_native_target_temperature = (
+                    None if value is None else float(value)
+                )
 
         if ClimateCapability.OPERATION_MODE in updates:
             value = updates[ClimateCapability.OPERATION_MODE]
 
-            if isinstance(value, ClimateOperationMode):
+            if value is None or isinstance(value, ClimateOperationMode):
                 self._apply_operation_mode(value)
-                self._record_report(ClimateCapability.OPERATION_MODE)
 
         if ClimateCapability.HEAT_DEMAND in updates:
             value = updates[ClimateCapability.HEAT_DEMAND]
 
-            if isinstance(value, bool):
+            if value is None or isinstance(value, bool):
                 self._heat_demand = value
-                self._record_report(ClimateCapability.HEAT_DEMAND)
 
         if ClimateCapability.HUMIDITY in updates:
             value = updates[ClimateCapability.HUMIDITY]
 
-            if isinstance(value, int | float):
-                self._attr_current_humidity = float(value)
-                self._record_report(ClimateCapability.HUMIDITY)
+            if value is None or isinstance(value, int | float):
+                self._attr_current_humidity = None if value is None else float(value)
 
         self._update_hvac_action()
-
-        self.async_write_ha_state()
-
-    def _record_report(self, capability: ClimateCapability) -> None:
-        """Invalidate any outstanding read for this reported field."""
-        self._report_versions[capability] = self._report_versions.get(capability, 0) + 1
 
     def _configure_features(self) -> None:
         """Configure Home Assistant features from device capabilities."""
@@ -206,10 +185,6 @@ class ZentralyClimate(ClimateEntity):
 
         if self._climate_api.supports(ClimateCapability.OPERATION_MODE):
             modes = self._configuration.operation_modes
-            if ClimateOperationMode.MANUAL in modes:
-                supported_features |= ClimateEntityFeature.TURN_ON
-            if ClimateOperationMode.OFF in modes:
-                supported_features |= ClimateEntityFeature.TURN_OFF
             self._attr_hvac_modes = [
                 hvac_mode
                 for operation_mode, hvac_mode in (
@@ -219,6 +194,10 @@ class ZentralyClimate(ClimateEntity):
                 )
                 if operation_mode in modes
             ]
+            if ClimateOperationMode.OFF in modes:
+                supported_features |= ClimateEntityFeature.TURN_OFF
+            if ClimateOperationMode.MANUAL in modes:
+                supported_features |= ClimateEntityFeature.TURN_ON
             if (
                 ClimateOperationMode.AWAY in modes
                 and ClimateOperationMode.MANUAL in modes
@@ -237,102 +216,6 @@ class ZentralyClimate(ClimateEntity):
             self._attr_hvac_mode = HVACMode.HEAT
 
         self._attr_supported_features = supported_features
-
-    async def async_update(self) -> None:
-        """Update climate state from the Zentraly device."""
-
-        if not self._device.connected:
-            return
-
-        report_versions = self._report_versions.copy()
-
-        current_temperature_task = (
-            asyncio.create_task(self._climate_api.async_get_current_temperature())
-            if self._climate_api.supports(ClimateCapability.LOCAL_TEMPERATURE)
-            else None
-        )
-
-        target_temperature_task = (
-            asyncio.create_task(self._climate_api.async_get_target_temperature())
-            if self._climate_api.supports(ClimateCapability.TARGET_TEMPERATURE)
-            else None
-        )
-
-        operation_mode_task = (
-            asyncio.create_task(self._climate_api.async_get_operation_mode())
-            if self._climate_api.supports(ClimateCapability.OPERATION_MODE)
-            else None
-        )
-
-        heat_demand_task = (
-            asyncio.create_task(self._climate_api.async_get_heat_demand())
-            if self._climate_api.supports(ClimateCapability.HEAT_DEMAND)
-            else None
-        )
-
-        humidity_task = (
-            asyncio.create_task(self._climate_api.async_get_humidity())
-            if self._climate_api.supports(ClimateCapability.HUMIDITY)
-            else None
-        )
-
-        tasks = [
-            task
-            for task in (
-                current_temperature_task,
-                target_temperature_task,
-                operation_mode_task,
-                heat_demand_task,
-                humidity_task,
-            )
-            if task is not None
-        ]
-
-        if tasks:
-            try:
-                await asyncio.gather(*tasks)
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        if current_temperature_task is not None and self._report_versions.get(
-            ClimateCapability.LOCAL_TEMPERATURE, 0
-        ) == report_versions.get(ClimateCapability.LOCAL_TEMPERATURE, 0):
-            current_temperature = current_temperature_task.result()
-
-            self._attr_native_current_temperature = current_temperature
-
-        if target_temperature_task is not None and self._report_versions.get(
-            ClimateCapability.TARGET_TEMPERATURE, 0
-        ) == report_versions.get(ClimateCapability.TARGET_TEMPERATURE, 0):
-            target_temperature = target_temperature_task.result()
-
-            self._attr_native_target_temperature = target_temperature
-
-        if operation_mode_task is not None and self._report_versions.get(
-            ClimateCapability.OPERATION_MODE, 0
-        ) == report_versions.get(ClimateCapability.OPERATION_MODE, 0):
-            operation_mode = operation_mode_task.result()
-
-            self._apply_operation_mode(operation_mode)
-
-        if heat_demand_task is not None and self._report_versions.get(
-            ClimateCapability.HEAT_DEMAND, 0
-        ) == report_versions.get(ClimateCapability.HEAT_DEMAND, 0):
-            heat_demand = heat_demand_task.result()
-
-            self._heat_demand = heat_demand
-
-        if humidity_task is not None and self._report_versions.get(
-            ClimateCapability.HUMIDITY, 0
-        ) == report_versions.get(ClimateCapability.HUMIDITY, 0):
-            humidity = humidity_task.result()
-
-            self._attr_current_humidity = humidity
-
-        self._update_hvac_action()
 
     def _apply_operation_mode(
         self,
@@ -398,6 +281,7 @@ class ZentralyClimate(ClimateEntity):
         step = self._configuration.temperature_step
         temperature = round(float(kwargs[ATTR_TEMPERATURE]) / step) * step
 
+        await self._async_wait_for_refresh()
         success = await self._climate_api.async_set_target_temperature(
             float(temperature)
         )
@@ -417,7 +301,17 @@ class ZentralyClimate(ClimateEntity):
 
         self._update_hvac_action()
 
-        self.async_write_ha_state()
+        updates: dict[object, Any] = {
+            ClimateCapability.TARGET_TEMPERATURE: float(temperature)
+        }
+        if (
+            self._climate_api.supports(ClimateCapability.OPERATION_MODE)
+            and self._configuration.mode_after_setpoint is not None
+        ):
+            updates[ClimateCapability.OPERATION_MODE] = (
+                self._configuration.mode_after_setpoint
+            )
+        self._update_confirmed(updates)
 
         if hvac_mode is not None:
             # Writing a setpoint selects manual mode on the thermostat.
@@ -445,6 +339,7 @@ class ZentralyClimate(ClimateEntity):
                 translation_domain=DOMAIN, translation_key="invalid_action"
             )
 
+        await self._async_wait_for_refresh()
         success = await self._climate_api.async_set_operation_mode(operation_mode)
 
         if not success:
@@ -455,7 +350,7 @@ class ZentralyClimate(ClimateEntity):
         self._apply_operation_mode(operation_mode)
         self._update_hvac_action()
 
-        self.async_write_ha_state()
+        self._update_confirmed({ClimateCapability.OPERATION_MODE: operation_mode})
 
     @override
     @translate_action_errors
@@ -476,6 +371,7 @@ class ZentralyClimate(ClimateEntity):
                 translation_domain=DOMAIN, translation_key="invalid_action"
             )
 
+        await self._async_wait_for_refresh()
         success = await self._climate_api.async_set_operation_mode(operation_mode)
 
         if not success:
@@ -486,14 +382,7 @@ class ZentralyClimate(ClimateEntity):
         self._apply_operation_mode(operation_mode)
         self._update_hvac_action()
 
-        self.async_write_ha_state()
-
-    @property
-    @override
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-
-        return self._device.device_info
+        self._update_confirmed({ClimateCapability.OPERATION_MODE: operation_mode})
 
 
 def _create_climate_entities(
@@ -501,7 +390,10 @@ def _create_climate_entities(
 ) -> list[ZentralyClimate]:
     """Create climate entities supported by a Zentraly device."""
 
-    climate_api = ZentralyClimateApi(device)
+    if not any(device.supports(capability) for capability in ClimateCapability):
+        return []
+
+    climate_api = get_platform_api(device, ZentralyClimateApi)
 
     if not any(climate_api.supports(capability) for capability in ClimateCapability):
         return []

@@ -80,7 +80,10 @@ def test_report(platform_device: MagicMock) -> None:
         capability=BinarySensorCapability.BOILER_ON,
     )
     with patch.object(entity, "async_write_ha_state") as publish:
-        entity._handle_state_update({BinarySensorCapability.BOILER_ON: True})
+        entity.coordinator = MagicMock(
+            data={(1, BinarySensorCapability.BOILER_ON): True}
+        )
+        entity._handle_coordinator_update()
         entity._handle_state_update({BinarySensorCapability.BOILER_ON: "invalid"})
     assert entity.is_on is True
     publish.assert_called_once_with()
@@ -99,7 +102,8 @@ async def test_opentherm_loss_clears_state(platform_device: MagicMock) -> None:
     assert entity.is_on is True
     platform_device.opentherm_connected = False
     with patch.object(entity, "async_write_ha_state") as publish:
-        entity._handle_device_state()
+        entity.coordinator = MagicMock(data={})
+        entity._handle_coordinator_update()
     assert entity.is_on is None
     assert entity.available
     publish.assert_called_once_with()

@@ -1,6 +1,7 @@
 """Select platform for Zentraly."""
 
-from typing import Any, assert_never, override
+from functools import partial
+from typing import Any, override
 
 from zentraly import (
     DisplayMode,
@@ -13,16 +14,40 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .actions import translate_action_errors
-from .const import DOMAIN, SCAN_INTERVAL as DEFAULT_SCAN_INTERVAL
+from .const import DOMAIN
+from .coordinator import ZentralyUpdateCoordinator
+from .entity import ZentralyEntity, get_platform_api, read_api_value
 from .models import ZentralyConfigEntry, ZentralyDevice
 
-SCAN_INTERVAL = DEFAULT_SCAN_INTERVAL
-
 PARALLEL_UPDATES = 1
+
+
+_READ_METHODS = {
+    SelectCapability.DISPLAY_MODE: "async_get_display_mode",
+    SelectCapability.OPERATION_MODE: "async_get_operation_mode",
+}
+
+
+def prepare_coordinator(
+    device: ZentralyDevice, coordinator: ZentralyUpdateCoordinator
+) -> None:
+    """Prepare public APIs and readers before the corresponding entities load."""
+    for endpoint in device.channel_endpoints:
+        api = coordinator.add_api(
+            ZentralySelectApi,
+            ZentralySelectApi(device, endpoint=endpoint),
+            endpoint=endpoint,
+        )
+        for capability, method in _READ_METHODS.items():
+            if api.supports(capability):
+                coordinator.add_reader(
+                    capability,
+                    getattr(api, method),
+                    endpoint=endpoint,
+                )
 
 
 def _create_select_entities(
@@ -30,10 +55,13 @@ def _create_select_entities(
 ) -> list[ZentralySelect]:
     """Create select entities supported by a Zentraly device."""
 
+    if not any(device.supports(capability) for capability in SelectCapability):
+        return []
+
     entities: list[ZentralySelect] = []
     endpoints = device.channel_endpoints
     for endpoint in endpoints:
-        select_api = ZentralySelectApi(device, endpoint=endpoint)
+        select_api = get_platform_api(device, ZentralySelectApi, endpoint=endpoint)
         entities.extend(
             ZentralySelect(
                 device=device,
@@ -77,7 +105,7 @@ async def async_setup_entry(
         )
 
 
-class ZentralySelect(SelectEntity):
+class ZentralySelect(ZentralyEntity, SelectEntity):
     """Representation of a Zentraly select."""
 
     _attr_has_entity_name = True
@@ -98,6 +126,15 @@ class ZentralySelect(SelectEntity):
         self._state_version = 0
         self._endpoint = channel if channel is not None else 1
 
+        super().__init__(
+            device,
+            {capability: partial(read_api_value, select_api, _READ_METHODS[capability])}
+            if capability in _READ_METHODS
+            else {},
+            endpoint=self._endpoint,
+            api=select_api,
+        )
+
         self._attr_unique_id = f"{device.device_id}_{capability.value}"
         self._attr_translation_key = capability.value
         if channel is not None:
@@ -112,63 +149,20 @@ class ZentralySelect(SelectEntity):
             option.value for option in select_api.get_options(capability)
         ]
 
-    @override
-    async def async_added_to_hass(self) -> None:
-        """Register Zentraly listeners and periodic state refresh."""
-
-        await super().async_added_to_hass()
-
-        self.async_on_remove(self._device.add_state_listener(self._handle_device_state))
-
-        self.async_on_remove(
-            self._device.add_connection_state_listener(self._handle_connection_state)
-        )
-
-        self.async_on_remove(
-            self._select_api.add_state_listener(self._handle_state_update)
-        )
-
-        self.async_schedule_update_ha_state(force_refresh=True)
-
-    @property
-    @override
-    def should_poll(self) -> bool:
-        """Use Home Assistant polling only when the device permits it."""
-        return self._device.supports_periodic_polling
-
     @property
     @override
     def available(self) -> bool:
         """Return availability independently of a missing attribute value."""
-        return (
-            self._device.available
-            and self._device.connected
-            and self._device.capability_enabled(
-                self._capability, endpoint=self._endpoint
-            )
+        return super().available and self._device.capability_enabled(
+            self._capability, endpoint=self._endpoint
         )
 
     def _handle_device_state(self) -> None:
         """Invalidate reads when shared availability changes."""
         if not self.available:
             self._state_version += 1
-        self.async_write_ha_state()
 
-    def _handle_connection_state(
-        self,
-        connected: bool,
-    ) -> None:
-        """Handle Zentraly connection-state changes."""
-
-        self._attr_available = connected
-        self._state_version += 1
-
-        if not connected:
-            self.async_write_ha_state()
-            return
-
-        self.async_schedule_update_ha_state(force_refresh=True)
-
+    @override
     def _handle_state_update(
         self,
         updates: dict[SelectCapability, Any],
@@ -179,49 +173,15 @@ class ZentralySelect(SelectEntity):
             return
 
         value = updates[self._capability]
+        if value is None:
+            self._state_version += 1
+            self._attr_current_option = None
+            return
 
         if value not in self._select_api.get_options(self._capability):
             return
 
         self._state_version += 1
-        option = value.value
-
-        if option not in self._attr_options:
-            self._attr_current_option = None
-            self.async_write_ha_state()
-            return
-
-        self._attr_current_option = option
-        self.async_write_ha_state()
-
-    async def async_update(self) -> None:
-        """Update select state from the Zentraly device."""
-
-        await self._device.async_refresh_dependencies(
-            self._capability, endpoint=self._endpoint
-        )
-
-        self._attr_available = self._device.connected
-
-        if not self._device.connected:
-            return
-
-        state_version = self._state_version
-        value: DisplayMode | SelectOperationMode | None
-        if self._capability is SelectCapability.DISPLAY_MODE:
-            value = await self._select_api.async_get_display_mode()
-        elif self._capability is SelectCapability.OPERATION_MODE:
-            value = await self._select_api.async_get_operation_mode()
-        else:
-            assert_never(self._capability)
-
-        if state_version != self._state_version:
-            return
-
-        if value is None:
-            self._attr_current_option = None
-            return
-
         option = value.value
 
         if option not in self._attr_options:
@@ -238,6 +198,7 @@ class ZentralySelect(SelectEntity):
     ) -> None:
         """Select a Zentraly option."""
 
+        await self._async_wait_for_refresh()
         if not self._device.connected:
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="cannot_connect"
@@ -273,11 +234,5 @@ class ZentralySelect(SelectEntity):
             )
 
         self._attr_current_option = value.value
+        self._update_confirmed({self._capability: value})
         self.async_write_ha_state()
-
-    @property
-    @override
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-
-        return self._device.device_info

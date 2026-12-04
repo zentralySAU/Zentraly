@@ -1,11 +1,11 @@
 """Tests for Zentraly device setup."""
 
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
-from zentraly import ZentralyAuthenticationError
+from zentraly import ZentralyAuthenticationError, ZentralyDeviceInfo
 
 from homeassistant.components.zentraly.const import DOMAIN
-from homeassistant.const import CONF_PASSWORD
+from homeassistant.const import CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant
 
 from .test_init import PARENT_MAC, PASSWORD, _parent_entry
@@ -22,6 +22,19 @@ async def test_reconnect_starts_reauth(hass: HomeAssistant) -> None:
         ),
         patch("homeassistant.components.zentraly.ZentralyApi.async_connect"),
         patch.object(hass.config_entries, "async_forward_entry_setups"),
+        patch(
+            "homeassistant.components.zentraly.get_device_platforms",
+            return_value=frozenset({Platform.BUTTON}),
+        ),
+        patch(
+            "homeassistant.components.zentraly.models.ZentralyDevice.connected",
+            new_callable=PropertyMock,
+            return_value=True,
+        ),
+        patch(
+            "homeassistant.components.zentraly.models.ZentralyDevice.async_get_device_info",
+            return_value=ZentralyDeviceInfo(),
+        ),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
 

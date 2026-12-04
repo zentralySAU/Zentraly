@@ -1,19 +1,18 @@
 """Binary sensor platform for Zentraly."""
 
-from typing import Any, assert_never, override
+from functools import partial
+from typing import Any, override
 
 from zentraly import BinarySensorCapability, ZentralyBinarySensorApi
 
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import SCAN_INTERVAL as DEFAULT_SCAN_INTERVAL
+from .coordinator import ZentralyUpdateCoordinator
+from .entity import ZentralyEntity, get_platform_api, read_api_value
 from .models import ZentralyConfigEntry, ZentralyDevice
-
-SCAN_INTERVAL = DEFAULT_SCAN_INTERVAL
 
 PARALLEL_UPDATES = 0
 
@@ -34,12 +33,46 @@ _DIAGNOSTIC_CAPABILITIES = frozenset(
 )
 
 
+_READ_METHODS = {
+    BinarySensorCapability.BOILER_ON: "async_get_boiler_on",
+    BinarySensorCapability.OT_HEATING_WATER_ACTIVE: "async_get_ot_heating_water_active",
+    BinarySensorCapability.OT_DHW_ENABLED: "async_get_ot_dhw_enabled",
+    BinarySensorCapability.OT_WINTER_MODE: "async_get_ot_winter_mode",
+}
+
+
+def _read_enabled(device: ZentralyDevice, capability: BinarySensorCapability) -> bool:
+    """Keep OpenTherm fields inactive while their transport is unavailable."""
+    return capability not in _OPENTHERM_CAPABILITIES or device.opentherm_connected
+
+
+def prepare_coordinator(
+    device: ZentralyDevice, coordinator: ZentralyUpdateCoordinator
+) -> None:
+    """Prepare public APIs and readers before the corresponding entities load."""
+    for endpoint in (1,):
+        api = coordinator.add_api(
+            ZentralyBinarySensorApi, ZentralyBinarySensorApi(device), endpoint=endpoint
+        )
+        for capability, method in _READ_METHODS.items():
+            if api.supports(capability):
+                coordinator.add_reader(
+                    capability,
+                    getattr(api, method),
+                    endpoint=endpoint,
+                    enabled=partial(_read_enabled, device, capability),
+                )
+
+
 def _create_binary_sensor_entities(
     device: ZentralyDevice,
 ) -> list[ZentralyBinarySensor]:
     """Create binary sensor entities supported by a Zentraly device."""
 
-    binary_sensor_api = ZentralyBinarySensorApi(device)
+    if not any(device.supports(capability) for capability in BinarySensorCapability):
+        return []
+
+    binary_sensor_api = get_platform_api(device, ZentralyBinarySensorApi)
 
     return [
         ZentralyBinarySensor(
@@ -82,7 +115,7 @@ async def async_setup_entry(
         )
 
 
-class ZentralyBinarySensor(BinarySensorEntity):
+class ZentralyBinarySensor(ZentralyEntity, BinarySensorEntity):
     """Representation of a Zentraly binary sensor."""
 
     _attr_has_entity_name = True
@@ -101,41 +134,31 @@ class ZentralyBinarySensor(BinarySensorEntity):
         self._capability = capability
         self._state_version = 0
 
+        super().__init__(
+            device,
+            {
+                capability: partial(
+                    read_api_value, binary_sensor_api, _READ_METHODS[capability]
+                )
+            }
+            if capability in _READ_METHODS
+            else {},
+            endpoint=1,
+            api=binary_sensor_api,
+            enabled=partial(_read_enabled, device, capability),
+        )
+
         self._attr_unique_id = f"{device.device_id}_{capability.value}"
         self._attr_translation_key = capability.value
 
         if capability in _DIAGNOSTIC_CAPABILITIES:
             self._attr_entity_category = EntityCategory.DIAGNOSTIC
 
-    @override
-    async def async_added_to_hass(self) -> None:
-        """Register Zentraly listeners and periodic state refresh."""
-
-        await super().async_added_to_hass()
-
-        self.async_on_remove(self._device.add_state_listener(self._handle_device_state))
-
-        self.async_on_remove(
-            self._device.add_connection_state_listener(self._handle_connection_state)
-        )
-
-        self.async_on_remove(
-            self._binary_sensor_api.add_state_listener(self._handle_state_update)
-        )
-
-        self.async_schedule_update_ha_state(force_refresh=True)
-
-    @property
-    @override
-    def should_poll(self) -> bool:
-        """Use Home Assistant polling only when the device permits it."""
-        return self._device.supports_periodic_polling
-
     @property
     @override
     def available(self) -> bool:
         """Return availability independently of a missing attribute value."""
-        return self._device.available and self._device.connected
+        return super().available
 
     def _handle_device_state(self) -> None:
         """Publish shared device state without starting another query."""
@@ -149,23 +172,8 @@ class ZentralyBinarySensor(BinarySensorEntity):
             and not self._device.opentherm_connected
         ):
             self._attr_is_on = None
-        self.async_write_ha_state()
 
-    def _handle_connection_state(
-        self,
-        connected: bool,
-    ) -> None:
-        """Handle Zentraly connection-state changes."""
-
-        self._attr_available = connected
-        self._state_version += 1
-
-        if not connected:
-            self.async_write_ha_state()
-            return
-
-        self.async_schedule_update_ha_state(force_refresh=True)
-
+    @override
     def _handle_state_update(
         self,
         updates: dict[BinarySensorCapability, Any],
@@ -177,10 +185,9 @@ class ZentralyBinarySensor(BinarySensorEntity):
 
         value = updates[self._capability]
 
-        if value is None and self._capability in _OPENTHERM_CAPABILITIES:
+        if value is None:
             self._state_version += 1
             self._attr_is_on = None
-            self.async_write_ha_state()
             return
 
         if not isinstance(value, bool):
@@ -188,49 +195,3 @@ class ZentralyBinarySensor(BinarySensorEntity):
 
         self._state_version += 1
         self._attr_is_on = value
-        self.async_write_ha_state()
-
-    async def async_update(self) -> None:
-        """Update binary sensor state from the Zentraly device."""
-
-        await self._device.async_refresh_dependencies(self._capability)
-
-        self._attr_available = self._device.connected
-
-        if not self._device.connected:
-            return
-
-        if (
-            self._capability in _OPENTHERM_CAPABILITIES
-            and not self._device.opentherm_connected
-        ):
-            self._attr_is_on = None
-            return
-
-        state_version = self._state_version
-        value: bool | None
-
-        if self._capability is BinarySensorCapability.BOILER_ON:
-            value = await self._binary_sensor_api.async_get_boiler_on()
-
-        elif self._capability is BinarySensorCapability.OT_HEATING_WATER_ACTIVE:
-            value = await self._binary_sensor_api.async_get_ot_heating_water_active()
-
-        elif self._capability is BinarySensorCapability.OT_DHW_ENABLED:
-            value = await self._binary_sensor_api.async_get_ot_dhw_enabled()
-
-        elif self._capability is BinarySensorCapability.OT_WINTER_MODE:
-            value = await self._binary_sensor_api.async_get_ot_winter_mode()
-
-        else:
-            assert_never(self._capability)
-
-        if state_version == self._state_version:
-            self._attr_is_on = value
-
-    @property
-    @override
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-
-        return self._device.device_info

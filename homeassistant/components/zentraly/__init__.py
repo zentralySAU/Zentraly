@@ -32,9 +32,11 @@ from homeassistant.exceptions import (
 )
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.importlib import async_import_module
 from homeassistant.helpers.typing import UNDEFINED
 
 from .const import DOMAIN
+from .coordinator import ZentralyUpdateCoordinator
 from .models import ZentralyConfigEntry, ZentralyData, ZentralyDevice
 from .platforms import get_device_platforms
 
@@ -248,7 +250,7 @@ async def async_setup_entry(
         ) from err
 
     if mac != entry.data[CONF_MAC]:
-        raise ConfigEntryNotReady(
+        raise ConfigEntryError(
             translation_domain=DOMAIN,
             translation_key="unexpected_device",
             translation_placeholders={"host": api.host},
@@ -260,18 +262,12 @@ async def async_setup_entry(
         mac=entry.data[CONF_MAC],
     )
 
-    #
-    # Register the parent device before creating child runtime devices.
-    #
-    # Children use the Home Assistant Device Registry ID of this device
-    # as their via_device_id.
-    #
-
+    # Children refer to the parent registry ID.
     device_registry = dr.async_get(hass)
 
     parent_device_entry = device_registry.async_get_or_create(
         config_entry_id=entry.entry_id,
-        **device.device_info,
+        **device.device_info.as_dict(),
     )
 
     children: dict[str, ZentralyDevice] = {}
@@ -307,7 +303,7 @@ async def async_setup_entry(
         child_device_entry = device_registry.async_get_or_create(
             config_entry_id=entry.entry_id,
             config_subentry_id=subentry_id,
-            **child.device_info,
+            **child.device_info.as_dict(),
         )
 
         child_registry_ids[subentry_id] = child_device_entry.id
@@ -366,12 +362,30 @@ async def async_setup_entry(
             )
         )
 
+    for current in (device, *children.values()):
+        coordinator = current.coordinator = ZentralyUpdateCoordinator(
+            hass, entry, current, periodic_polling=current.supports_periodic_polling
+        )
+        for platform in get_device_platforms(current.device_id):
+            module = await async_import_module(
+                hass, f"homeassistant.components.zentraly.{platform}"
+            )
+            prepare = getattr(module, "prepare_coordinator", None)
+            if prepare is not None:
+                prepare(current, coordinator)
+
+    if device.coordinator is not None:
+        await device.coordinator.async_config_entry_first_refresh()
+    for child in children.values():
+        if child.coordinator is not None:
+            await child.coordinator.async_config_entry_first_refresh()
+
     await hass.config_entries.async_forward_entry_setups(
         entry,
         platforms,
     )
 
-    _LOGGER.info(
+    _LOGGER.debug(
         "Zentraly device created in Home Assistant: "
         "device_id=%s mac=%s ip=%s children=%s",
         device.device_id,

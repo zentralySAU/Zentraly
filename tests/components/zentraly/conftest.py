@@ -63,6 +63,7 @@ def platform_device() -> MagicMock:
     device = MagicMock(spec=ZentralyDevice)
     device.device_id = "ZTTIN0100000631"
     device.connected = True
+    device.coordinator = None
     device.capability_enabled.return_value = True
     device.opentherm_connected = True
     return device
@@ -74,7 +75,7 @@ def mock_setup_entry() -> Generator[AsyncMock]:
 
     with patch(
         "homeassistant.components.zentraly.async_setup_entry",
-        return_value=True,
+        return_value=None,
     ) as mock_setup:
         yield mock_setup
 
@@ -83,16 +84,19 @@ DEVICE_ID = "ZTTIN0100000631"
 MAC = "dcda0c58c8d8"
 HOST = "192.168.1.42"
 PORT = 12345
-PASSWORD = "test-password"
+PASSWORD = "ABC123"
 ENTITY_ID = "climate.zttin0100000631"
 
 
 @pytest.fixture
-def mock_config_entry(hass: HomeAssistant) -> MockConfigEntry:
+def mock_config_entry(
+    hass: HomeAssistant, request: pytest.FixtureRequest
+) -> MockConfigEntry:
     """Return a registered thermostat config entry."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id=DEVICE_ID,
+        pref_disable_polling=getattr(request, "param", False),
         data={
             CONF_HOST: HOST,
             CONF_PORT: PORT,
@@ -194,14 +198,15 @@ async def setup_integration(
     mock_api: MagicMock,
     mock_climate_api: MagicMock,
     mock_device_info: AsyncMock,
-) -> None:
+) -> AsyncIterator[None]:
     """Load the integration and its real climate platform through Home Assistant."""
     with patch(
         "homeassistant.components.zentraly.get_device_platforms",
         return_value=frozenset({Platform.CLIMATE}),
     ):
         assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
-    await hass.async_block_till_done()
+        await hass.async_block_till_done()
+        yield
 
 
 @pytest.fixture

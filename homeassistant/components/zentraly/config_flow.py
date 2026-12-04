@@ -2,7 +2,9 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from ipaddress import IPv4Address
 import logging
+import re
 from types import MappingProxyType
 from typing import Any, override
 
@@ -21,7 +23,7 @@ from zentraly import (
 
 from homeassistant.config_entries import (
     SOURCE_REAUTH,
-    ConfigEntry,
+    SOURCE_RECONFIGURE,
     ConfigEntryState,
     ConfigFlow as HAConfigFlow,
     ConfigFlowResult,
@@ -43,18 +45,32 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 from .const import DOMAIN
+from .models import ZentralyConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
 SUBENTRY_TYPE_DEVICE = "device"
 CONF_PARENT = "parent"
 CONF_AREA_ID = "area_id"
+DEFAULT_PORT = 80
 
 PASSWORD_SCHEMA = probatio.Schema(
     {
-        probatio.Required(CONF_PASSWORD): str,
+        probatio.Required(probatio.Secret(CONF_PASSWORD)): selector.TextSelector(
+            selector.TextSelectorConfig(
+                type=selector.TextSelectorType.PASSWORD, autocomplete="current-password"
+            )
+        )
     }
 )
+MANUAL_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(CONF_HOST): selector.TextSelector(),
+        probatio.Required(CONF_DEVICE_ID): selector.TextSelector(),
+        **PASSWORD_SCHEMA.schema,
+    }
+)
+
 
 CHILD_DEVICE_SCHEMA = probatio.Schema(
     {
@@ -85,7 +101,7 @@ class ChildDetails:
 
 @callback
 def _async_add_child(
-    hass: HomeAssistant, entry: ConfigEntry, data: dict[str, str]
+    hass: HomeAssistant, entry: ZentralyConfigEntry, data: dict[str, str]
 ) -> ChildDetails:
     """Persist the child before offering optional name and area changes."""
     subentry = ConfigSubentry(
@@ -142,7 +158,7 @@ def _async_save_child_details(
 
 
 def _device_id_is_configured_as_subentry(
-    config_entries: list[ConfigEntry],
+    config_entries: list[ZentralyConfigEntry],
     device_id: str,
 ) -> bool:
     """Return whether a device ID is configured as a Zentraly subentry."""
@@ -159,7 +175,7 @@ def _device_id_is_configured_as_subentry(
 
 
 def _device_id_is_configured(
-    config_entries: list[ConfigEntry],
+    config_entries: list[ZentralyConfigEntry],
     device_id: str,
 ) -> bool:
     """Return whether a device ID is already configured in Zentraly."""
@@ -182,7 +198,7 @@ def _device_id_is_configured(
 
 
 def _child_limit_reached(
-    entry: ConfigEntry,
+    entry: ZentralyConfigEntry,
     parent_device_id: str,
 ) -> bool:
     """Return whether a parent reached its child-device limit."""
@@ -200,7 +216,7 @@ def _child_limit_reached(
     return child_count >= max_children
 
 
-def _parent_error(entry: ConfigEntry) -> str | None:
+def _parent_error(entry: ZentralyConfigEntry) -> str | None:
     """Return why an entry cannot currently accept a child."""
     if entry.state is not ConfigEntryState.LOADED:
         return "entry_not_loaded"
@@ -225,7 +241,7 @@ def _normalize_mac(mac: str) -> str:
 
 
 async def _async_validate_child(
-    hass: HomeAssistant, entry: ConfigEntry, user_input: dict[str, Any]
+    hass: HomeAssistant, entry: ZentralyConfigEntry, user_input: dict[str, Any]
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Validate child identity for either configuration entry point."""
     device_id = str(user_input[CONF_DEVICE_ID]).strip().upper()
@@ -263,7 +279,7 @@ class ZentralyConfigFlow(HAConfigFlow, domain=DOMAIN):
     @override
     def async_get_supported_subentry_types(
         cls,
-        config_entry: ConfigEntry,
+        config_entry: ZentralyConfigEntry,
     ) -> dict[str, type[ConfigSubentryFlow]]:
         """Return the subentries supported by this config entry."""
 
@@ -314,7 +330,7 @@ class ZentralyConfigFlow(HAConfigFlow, domain=DOMAIN):
             }
         )
 
-        _LOGGER.info(
+        _LOGGER.debug(
             "Zentraly device discovered: %s at %s:%s",
             device_id,
             self.data[CONF_HOST],
@@ -322,6 +338,28 @@ class ZentralyConfigFlow(HAConfigFlow, domain=DOMAIN):
         )
 
         await self.async_set_unique_id(device_id)
+
+        if (
+            (
+                entry := self.hass.config_entries.async_entry_for_domain_unique_id(
+                    DOMAIN, device_id
+                )
+            )
+            and entry.state is ConfigEntryState.SETUP_ERROR
+            and entry.error_reason_translation_key == "unexpected_device"
+            and (entry.data[CONF_HOST], entry.data[CONF_PORT])
+            != (discovery_info.host, discovery_info.port)
+        ):
+            self.hass.config_entries.async_update_entry(
+                entry,
+                data={
+                    **entry.data,
+                    CONF_HOST: discovery_info.host,
+                    CONF_PORT: discovery_info.port,
+                },
+            )
+            if not entry.update_listeners:
+                self.hass.config_entries.async_schedule_reload(entry.entry_id)
 
         self._abort_if_unique_id_configured(
             updates={
@@ -343,39 +381,18 @@ class ZentralyConfigFlow(HAConfigFlow, domain=DOMAIN):
         return await self.async_step_auth()
 
     async def async_step_auth(
-        self,
-        user_input: dict[str, Any] | None = None,
+        self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle password authentication."""
-
+        """Authenticate discovered devices or recover an existing entry."""
         errors: dict[str, str] = {}
-
         if user_input is not None:
-            password = user_input[CONF_PASSWORD]
-
-            api = ZentralyApi(
-                session=async_get_clientsession(self.hass),
-                host=self.data[CONF_HOST],
-                port=self.data[CONF_PORT],
-                password=password,
-                device_id=self.data[CONF_DEVICE_ID],
-            )
-
-            try:
-                mac = await api.async_validate_password()
-
-            except ZentralyAuthenticationError:
-                errors["base"] = "invalid_auth"
-
-            except ZentralyConnectionError:
-                errors["base"] = "cannot_connect"
-
-            else:
+            errors = await self._async_validate_input(user_input)
+            if not errors:
                 if self.source == SOURCE_REAUTH:
                     entry = self._get_reauth_entry()
-                    if mac.lower() != entry.data[CONF_MAC].lower():
+                    if self.data[CONF_MAC].lower() != entry.data[CONF_MAC].lower():
                         return self.async_abort(reason="wrong_device")
-
+                    password = self.data[CONF_PASSWORD]
                     reload_by_listener = (
                         bool(entry.update_listeners)
                         and password != entry.data[CONF_PASSWORD]
@@ -386,22 +403,9 @@ class ZentralyConfigFlow(HAConfigFlow, domain=DOMAIN):
                     if not reload_by_listener:
                         self.hass.config_entries.async_schedule_reload(entry.entry_id)
                     return result
-
-                self.data[CONF_PASSWORD] = password
-                self.data[CONF_MAC] = mac
-
-                _LOGGER.info(
-                    "Zentraly device validated: device_id=%s mac=%s ip=%s",
-                    self.data[CONF_DEVICE_ID],
-                    mac,
-                    self.data[CONF_HOST],
-                )
-
                 return self.async_create_entry(
-                    title=self.data[CONF_DEVICE_ID],
-                    data=self.data,
+                    title=self.data[CONF_DEVICE_ID], data=self.data
                 )
-
         return self.async_show_form(
             step_id="auth",
             data_schema=PASSWORD_SCHEMA,
@@ -409,8 +413,145 @@ class ZentralyConfigFlow(HAConfigFlow, domain=DOMAIN):
             description_placeholders=self.context["title_placeholders"],
         )
 
+    async def _async_validate_input(self, user_input: dict[str, Any]) -> dict[str, str]:
+        """Validate credentials through the public library API."""
+        errors: dict[str, str] = {}
+
+        password = user_input[CONF_PASSWORD]
+        if re.fullmatch(r"[A-Za-z0-9]{6}", password) is None:
+            field = "base" if self.source == SOURCE_RECONFIGURE else CONF_PASSWORD
+            return {field: "invalid_password_format"}
+        password = password.upper()
+
+        api = ZentralyApi(
+            session=async_get_clientsession(self.hass),
+            host=self.data[CONF_HOST],
+            port=self.data[CONF_PORT],
+            password=password,
+            device_id=self.data[CONF_DEVICE_ID],
+        )
+
+        try:
+            mac = await api.async_validate_password()
+
+        except ZentralyAuthenticationError:
+            errors["base"] = "invalid_auth"
+
+        except ZentralyConnectionError:
+            errors["base"] = "cannot_connect"
+
+        else:
+            if self.source not in (SOURCE_REAUTH, SOURCE_RECONFIGURE):
+                self._async_abort_entries_match({CONF_MAC: mac})
+                if any(
+                    subentry.data.get(CONF_MAC) == mac
+                    for entry in self._async_current_entries()
+                    for subentry in entry.subentries.values()
+                ):
+                    self._async_abort_entries_match()
+
+            self.data[CONF_PASSWORD] = password
+            self.data[CONF_MAC] = mac
+
+            _LOGGER.debug(
+                "Zentraly device validated: device_id=%s mac=%s ip=%s",
+                self.data[CONF_DEVICE_ID],
+                mac,
+                self.data[CONF_HOST],
+            )
+
+        return errors
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Validate a new IPv4 endpoint without replacing the device identity."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            host = user_input[CONF_HOST].strip()
+            try:
+                IPv4Address(host)
+            except ValueError:
+                errors[CONF_HOST] = "invalid_host"
+            else:
+                self.data = {**entry.data, CONF_HOST: host, CONF_PORT: DEFAULT_PORT}
+                errors = await self._async_validate_input(
+                    {CONF_PASSWORD: entry.data[CONF_PASSWORD]}
+                )
+                if not errors:
+                    if self.data[CONF_MAC].lower() != entry.data[CONF_MAC].lower():
+                        errors["base"] = "wrong_device"
+                    else:
+                        updates = {
+                            CONF_HOST: host,
+                            CONF_PORT: DEFAULT_PORT,
+                            CONF_PASSWORD: self.data[CONF_PASSWORD],
+                        }
+                        reload_by_listener = bool(entry.update_listeners) and any(
+                            entry.data[key] != value for key, value in updates.items()
+                        )
+                        result = self.async_update_and_abort(
+                            entry, data_updates=updates
+                        )
+                        if not reload_by_listener:
+                            self.hass.config_entries.async_schedule_reload(
+                                entry.entry_id
+                            )
+                        return result
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                probatio.Schema(
+                    {probatio.Required(CONF_HOST): selector.TextSelector()}
+                ),
+                entry.data | (user_input or {}),
+            ),
+            errors=errors,
+        )
+
     @override
     async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Choose how to add a Zentraly device."""
+        return self.async_show_menu(step_id="user", menu_options=["manual", "parent"])
+
+    async def async_step_manual(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Set up a supported thermostat using its connection details."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            device_id = user_input[CONF_DEVICE_ID].strip()
+            host = user_input[CONF_HOST].strip()
+            try:
+                IPv4Address(host)
+            except ValueError:
+                errors[CONF_HOST] = "invalid_host"
+            if not supports_zeroconf_setup(device_id):
+                errors[CONF_DEVICE_ID] = "unsupported_device"
+            if not errors:
+                await self.async_set_unique_id(device_id, raise_on_progress=False)
+                self._abort_if_unique_id_configured()
+                if _device_id_is_configured_as_subentry(
+                    self._async_current_entries(), device_id
+                ):
+                    return self.async_abort(reason="already_configured")
+                self.data = {
+                    CONF_HOST: host,
+                    CONF_PORT: DEFAULT_PORT,
+                    CONF_DEVICE_ID: device_id,
+                }
+                errors = await self._async_validate_input(user_input)
+                if not errors:
+                    return self.async_create_entry(title=device_id, data=self.data)
+
+        return self.async_show_form(
+            step_id="manual", data_schema=MANUAL_SCHEMA, errors=errors
+        )
+
+    async def async_step_parent(
         self,
         user_input: dict[str, Any] | None = None,
     ) -> ConfigFlowResult:
@@ -439,7 +580,7 @@ class ZentralyConfigFlow(HAConfigFlow, domain=DOMAIN):
             errors["base"] = "parent_unavailable"
 
         return self.async_show_form(
-            step_id="user",
+            step_id="parent",
             data_schema=probatio.Schema(
                 {
                     probatio.Required(CONF_PARENT): selector.SelectSelector(
