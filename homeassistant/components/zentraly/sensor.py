@@ -1,5 +1,6 @@
 """Sensor platform for Zentraly."""
 
+from functools import partial
 from typing import Any, override
 
 from zentraly import SensorCapability, ZentralyOutputType, ZentralySensorApi
@@ -19,13 +20,12 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN, SCAN_INTERVAL as DEFAULT_SCAN_INTERVAL
+from .const import DOMAIN
+from .coordinator import ZentralyUpdateCoordinator
+from .entity import ZentralyEntity, get_platform_api, read_api_value
 from .models import ZentralyConfigEntry, ZentralyDevice
-
-SCAN_INTERVAL = DEFAULT_SCAN_INTERVAL
 
 PARALLEL_UPDATES = 0
 
@@ -66,12 +66,60 @@ _REPORT_ONLY_CAPABILITIES = frozenset(
 )
 
 
+_READ_METHODS = {
+    SensorCapability.OUTPUT_TYPE: "async_get_output_type",
+    SensorCapability.ERROR_ID: "async_get_error_id",
+    SensorCapability.WIFI_SIGNAL_POWER: "async_get_wifi_signal_power",
+    SensorCapability.VOLTAGE: "async_get_voltage",
+    SensorCapability.CURRENT: "async_get_current",
+    SensorCapability.POWER: "async_get_power",
+    SensorCapability.DAILY_ENERGY: "async_get_daily_energy",
+    SensorCapability.CH_SETPOINT: "async_get_ch_setpoint",
+    SensorCapability.MODULATION_LEVEL: "async_get_modulation_level",
+    SensorCapability.CH_WATER_PRESSURE: "async_get_ch_water_pressure",
+    SensorCapability.DHW_FLOW_RATE: "async_get_dhw_flow_rate",
+    SensorCapability.FEED_TEMPERATURE: "async_get_feed_temperature",
+    SensorCapability.DHW_TEMPERATURE: "async_get_dhw_temperature",
+    SensorCapability.DHW_SETPOINT: "async_get_dhw_setpoint",
+    SensorCapability.BATTERY_LEVEL: "async_get_battery_level",
+}
+
+
+def _read_enabled(device: ZentralyDevice, capability: SensorCapability) -> bool:
+    """Keep OpenTherm fields inactive while their transport is unavailable."""
+    return capability not in _OPENTHERM_CAPABILITIES or device.opentherm_connected
+
+
+def prepare_coordinator(
+    device: ZentralyDevice, coordinator: ZentralyUpdateCoordinator
+) -> None:
+    """Prepare public APIs and readers before the corresponding entities load."""
+    for endpoint in (1,):
+        api = coordinator.add_api(
+            ZentralySensorApi, ZentralySensorApi(device), endpoint=endpoint
+        )
+        for capability, method in _READ_METHODS.items():
+            if api.supports(capability) and not (
+                device.via_device_id is not None
+                and capability is SensorCapability.WIFI_SIGNAL_POWER
+            ):
+                coordinator.add_reader(
+                    capability,
+                    getattr(api, method),
+                    endpoint=endpoint,
+                    enabled=partial(_read_enabled, device, capability),
+                )
+
+
 def _create_sensor_entities(
     device: ZentralyDevice,
 ) -> list[ZentralySensor]:
     """Create sensor entities supported by a Zentraly device."""
 
-    sensor_api = ZentralySensorApi(device)
+    if not any(device.supports(capability) for capability in SensorCapability):
+        return []
+
+    sensor_api = get_platform_api(device, ZentralySensorApi)
 
     return [
         ZentralySensor(
@@ -129,7 +177,7 @@ async def async_setup_entry(
         )
 
 
-class ZentralySensor(SensorEntity):
+class ZentralySensor(ZentralyEntity, SensorEntity):
     """Representation of a Zentraly sensor."""
 
     _attr_has_entity_name = True
@@ -147,6 +195,16 @@ class ZentralySensor(SensorEntity):
         self._sensor_api = sensor_api
         self._capability = capability
         self._state_version = 0
+
+        super().__init__(
+            device,
+            {capability: partial(read_api_value, sensor_api, _READ_METHODS[capability])}
+            if capability in _READ_METHODS
+            else {},
+            endpoint=1,
+            api=sensor_api,
+            enabled=partial(_read_enabled, device, capability),
+        )
 
         self._attr_unique_id = f"{device.device_id}_{capability.value}"
         self._attr_translation_key = capability.value
@@ -208,39 +266,11 @@ class ZentralySensor(SensorEntity):
                 UnitOfVolumeFlowRate.LITERS_PER_MINUTE
             )
 
-    @override
-    async def async_added_to_hass(self) -> None:
-        """Register Zentraly listeners and periodic state refresh."""
-
-        await super().async_added_to_hass()
-
-        self.async_on_remove(self._device.add_state_listener(self._handle_device_state))
-
-        self.async_on_remove(
-            self._device.add_connection_state_listener(self._handle_connection_state)
-        )
-
-        self.async_on_remove(
-            self._sensor_api.add_state_listener(self._handle_state_update)
-        )
-
-        if self._capability not in _REPORT_ONLY_CAPABILITIES:
-            self.async_schedule_update_ha_state(force_refresh=True)
-
-    @property
-    @override
-    def should_poll(self) -> bool:
-        """Use Home Assistant polling only when the device permits it."""
-        return (
-            self._device.supports_periodic_polling
-            and self._capability not in _REPORT_ONLY_CAPABILITIES
-        )
-
     @property
     @override
     def available(self) -> bool:
         """Return availability independently of a missing attribute value."""
-        return self._device.available and self._device.connected
+        return super().available
 
     def _handle_device_state(self) -> None:
         """Publish shared device state without starting another query."""
@@ -261,27 +291,8 @@ class ZentralySensor(SensorEntity):
         if self._capability is SensorCapability.OUTPUT_TYPE:
             value = self._device.output_type
             self._attr_native_value = value.value if value is not None else None
-        self.async_write_ha_state()
 
-    def _handle_connection_state(
-        self,
-        connected: bool,
-    ) -> None:
-        """Handle Zentraly connection-state changes."""
-
-        self._attr_available = connected
-        self._state_version += 1
-
-        if not connected:
-            self.async_write_ha_state()
-            return
-
-        if self._capability in _REPORT_ONLY_CAPABILITIES:
-            self.async_write_ha_state()
-            return
-
-        self.async_schedule_update_ha_state(force_refresh=True)
-
+    @override
     def _handle_state_update(
         self,
         updates: dict[SensorCapability, Any],
@@ -292,6 +303,10 @@ class ZentralySensor(SensorEntity):
             return
 
         value = updates[self._capability]
+        if value is None:
+            self._state_version += 1
+            self._attr_native_value = None
+            return
 
         if self._capability is SensorCapability.OUTPUT_TYPE:
             if not isinstance(value, ZentralyOutputType):
@@ -299,14 +314,12 @@ class ZentralySensor(SensorEntity):
 
             self._state_version += 1
             self._attr_native_value = value.value
-            self.async_write_ha_state()
             return
 
         if self._capability in _OPENTHERM_CAPABILITIES:
             if not self._device.opentherm_connected:
                 self._state_version += 1
                 self._attr_native_value = None
-                self.async_write_ha_state()
                 return
 
         if not isinstance(value, int | float):
@@ -314,95 +327,3 @@ class ZentralySensor(SensorEntity):
 
         self._state_version += 1
         self._attr_native_value = value
-        self.async_write_ha_state()
-
-    async def async_update(self) -> None:
-        """Update sensor state from the Zentraly device."""
-
-        await self._device.async_refresh_dependencies(self._capability)
-
-        self._attr_available = self._device.connected
-
-        if not self._device.connected:
-            return
-
-        if self._capability in _REPORT_ONLY_CAPABILITIES:
-            return
-
-        state_version = self._state_version
-        if self._capability is SensorCapability.OUTPUT_TYPE:
-            output_type = await self._sensor_api.async_get_output_type()
-
-            if state_version != self._state_version:
-                return
-
-            if output_type is None:
-                self._attr_native_value = None
-                return
-
-            self._attr_native_value = output_type.value
-            return
-
-        if (
-            self._capability in _OPENTHERM_CAPABILITIES
-            and not self._device.opentherm_connected
-        ):
-            self._attr_native_value = None
-            return
-
-        value: int | float | None
-
-        if self._capability is SensorCapability.ERROR_ID:
-            value = await self._sensor_api.async_get_error_id()
-
-        elif self._capability is SensorCapability.WIFI_SIGNAL_POWER:
-            value = await self._sensor_api.async_get_wifi_signal_power()
-
-        elif self._capability is SensorCapability.VOLTAGE:
-            value = await self._sensor_api.async_get_voltage()
-
-        elif self._capability is SensorCapability.CURRENT:
-            value = await self._sensor_api.async_get_current()
-
-        elif self._capability is SensorCapability.POWER:
-            value = await self._sensor_api.async_get_power()
-
-        elif self._capability is SensorCapability.DAILY_ENERGY:
-            value = await self._sensor_api.async_get_daily_energy()
-
-        elif self._capability is SensorCapability.CH_SETPOINT:
-            value = await self._sensor_api.async_get_ch_setpoint()
-
-        elif self._capability is SensorCapability.MODULATION_LEVEL:
-            value = await self._sensor_api.async_get_modulation_level()
-
-        elif self._capability is SensorCapability.CH_WATER_PRESSURE:
-            value = await self._sensor_api.async_get_ch_water_pressure()
-
-        elif self._capability is SensorCapability.DHW_FLOW_RATE:
-            value = await self._sensor_api.async_get_dhw_flow_rate()
-
-        elif self._capability is SensorCapability.FEED_TEMPERATURE:
-            value = await self._sensor_api.async_get_feed_temperature()
-
-        elif self._capability is SensorCapability.DHW_TEMPERATURE:
-            value = await self._sensor_api.async_get_dhw_temperature()
-
-        elif self._capability is SensorCapability.DHW_SETPOINT:
-            value = await self._sensor_api.async_get_dhw_setpoint()
-
-        elif self._capability is SensorCapability.BATTERY_LEVEL:
-            value = await self._sensor_api.async_get_battery_level()
-
-        else:
-            return
-
-        if state_version == self._state_version:
-            self._attr_native_value = value
-
-    @property
-    @override
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-
-        return self._device.device_info

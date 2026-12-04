@@ -148,7 +148,8 @@ def test_flow_report(platform_device: MagicMock) -> None:
         capability=SensorCapability.DHW_FLOW_RATE,
     )
     with patch.object(entity, "async_write_ha_state") as publish:
-        entity._handle_state_update({SensorCapability.DHW_FLOW_RATE: 8.0})
+        entity.coordinator = MagicMock(data={(1, SensorCapability.DHW_FLOW_RATE): 8.0})
+        entity._handle_coordinator_update()
         entity._handle_state_update({SensorCapability.DHW_FLOW_RATE: "invalid"})
     assert entity.native_value == 8.0
     publish.assert_called_once_with()
@@ -167,7 +168,8 @@ async def test_opentherm_loss_clears_flow(platform_device: MagicMock) -> None:
     assert entity.native_value == 7.5
     platform_device.opentherm_connected = False
     with patch.object(entity, "async_write_ha_state") as publish:
-        entity._handle_device_state()
+        entity.coordinator = MagicMock(data={})
+        entity._handle_coordinator_update()
     assert entity.native_value is None
     assert entity.available
     publish.assert_called_once_with()

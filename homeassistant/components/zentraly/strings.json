@@ -21,11 +21,14 @@
       "invalid_area": "This area no longer exists. Select another area or clear the selection.",
       "invalid_auth": "[%key:common::config_flow::error::invalid_auth%]",
       "invalid_device": "[%key:component::zentraly::config_subentries::device::error::invalid_device%]",
+      "invalid_host": "[%key:common::config_flow::error::invalid_host%]",
       "invalid_mac": "[%key:component::zentraly::config_subentries::device::error::invalid_mac%]",
+      "invalid_password_format": "The password must contain exactly 6 letters or digits (A–Z, a–z, 0–9).",
       "parent_unavailable": "The selected parent is no longer available. Select another parent.",
       "unknown": "Unexpected error.",
       "unsupported_child": "[%key:component::zentraly::config_subentries::device::error::unsupported_child%]",
-      "unsupported_device": "[%key:component::zentraly::config_subentries::device::error::unsupported_device%]"
+      "unsupported_device": "This Zentraly device is not supported.",
+      "wrong_device": "The device at this address does not match the configured device."
     },
     "flow_title": "{name}",
     "step": {
@@ -34,7 +37,7 @@
           "password": "[%key:common::config_flow::data::password%]"
         },
         "data_description": {
-          "password": "The password configured on the Zentraly device."
+          "password": "The 6-character device password, containing only letters and digits. Letters are converted to uppercase."
         },
         "description": "Enter the password for the Zentraly device.",
         "title": "Authentication"
@@ -63,7 +66,20 @@
         "submit": "Finish",
         "title": "Name and assign"
       },
-      "user": {
+      "manual": {
+        "data": {
+          "device_id": "Device ID",
+          "host": "[%key:common::config_flow::data::host%]",
+          "password": "[%key:common::config_flow::data::password%]"
+        },
+        "data_description": {
+          "device_id": "The device ID printed on the Zentraly device.",
+          "host": "The IPv4 address of the Zentraly device.",
+          "password": "[%key:component::zentraly::config::step::auth::data_description::password%]"
+        },
+        "description": "Enter the connection details for your Zentraly device."
+      },
+      "parent": {
         "data": {
           "parent": "Parent device"
         },
@@ -72,6 +88,22 @@
         },
         "description": "Select the parent device.",
         "title": "Add Zentraly child device"
+      },
+      "reconfigure": {
+        "data": {
+          "host": "[%key:common::config_flow::data::host%]"
+        },
+        "data_description": {
+          "host": "The IPv4 address of the configured Zentraly device."
+        },
+        "description": "Enter the new IPv4 address. The current device credentials will be used to verify its identity.",
+        "title": "Change device IP address"
+      },
+      "user": {
+        "menu_options": {
+          "manual": "Add a device by IP address",
+          "parent": "Add a child device"
+        }
       }
     }
   },

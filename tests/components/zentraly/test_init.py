@@ -46,7 +46,7 @@ PARENT_MAC = "dcda0c58c8d8"
 CHILD_MAC = "1020ba12316c"
 ZTEIM_MAC = "aabbccddeeff"
 
-PASSWORD = "test-password"
+PASSWORD = "ABC123"
 
 
 async def test_unload_clears_real_pending_requests(
@@ -63,6 +63,19 @@ async def test_unload_clears_real_pending_requests(
         ),
         patch("homeassistant.components.zentraly.ZentralyApi.async_connect"),
         patch.object(hass.config_entries, "async_forward_entry_setups"),
+        patch(
+            "homeassistant.components.zentraly.get_device_platforms",
+            return_value=frozenset({Platform.BUTTON}),
+        ),
+        patch(
+            "homeassistant.components.zentraly.models.ZentralyDevice.connected",
+            new_callable=PropertyMock,
+            return_value=True,
+        ),
+        patch(
+            "homeassistant.components.zentraly.models.ZentralyDevice.async_get_device_info",
+            return_value=ZentralyDeviceInfo(),
+        ),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
     with patch(
@@ -259,7 +272,7 @@ async def test_refresh_device_info(
     api.port = PORT
     device = create_device(api, PARENT_DEVICE_ID, PARENT_MAC)
     registered = device_registry.async_get_or_create(
-        config_entry_id=entry.entry_id, **device.device_info
+        config_entry_id=entry.entry_id, **device.device_info.as_dict()
     )
     with patch.object(
         type(device),
@@ -367,7 +380,7 @@ async def test_partial_device_info_after_restart(
     device = create_device(api, PARENT_DEVICE_ID, PARENT_MAC)
     registered = device_registry.async_get_or_create(
         config_entry_id=entry.entry_id,
-        **device.device_info,
+        **device.device_info.as_dict(),
         sw_version="1.0",
         hw_version="2.0",
     )
@@ -468,6 +481,19 @@ async def test_setup_failure_disconnects(hass: HomeAssistant) -> None:
         patch(
             "homeassistant.components.zentraly.ZentralyApi.async_disconnect"
         ) as disconnect,
+        patch(
+            "homeassistant.components.zentraly.get_device_platforms",
+            return_value=frozenset({Platform.BUTTON}),
+        ),
+        patch(
+            "homeassistant.components.zentraly.models.ZentralyDevice.connected",
+            new_callable=PropertyMock,
+            return_value=True,
+        ),
+        patch(
+            "homeassistant.components.zentraly.models.ZentralyDevice.async_get_device_info",
+            return_value=ZentralyDeviceInfo(),
+        ),
         patch.object(
             hass.config_entries,
             "async_forward_entry_setups",
@@ -492,6 +518,13 @@ async def test_device_info_connection_and_unload(hass: HomeAssistant) -> None:
     api.async_validate_password.return_value = PARENT_MAC
     started = asyncio.Event()
     cancelled = asyncio.Event()
+    listening = asyncio.Event()
+
+    def register_connection_listener(listener: object) -> MagicMock:
+        listening.set()
+        return api.add_connection_state_listener.return_value
+
+    api.add_connection_state_listener.side_effect = register_connection_listener
 
     async def read() -> ZentralyDeviceInfo:
         started.set()
@@ -505,25 +538,36 @@ async def test_device_info_connection_and_unload(hass: HomeAssistant) -> None:
         patch("homeassistant.components.zentraly.ZentralyApi", return_value=api),
         patch.object(hass.config_entries, "async_forward_entry_setups"),
         patch(
+            "homeassistant.components.zentraly.get_device_platforms",
+            return_value=frozenset({Platform.BUTTON}),
+        ),
+        patch(
             "homeassistant.components.zentraly.models.ZentralyDevice.async_get_device_info",
             side_effect=read,
         ) as read_info,
     ):
-        assert await hass.config_entries.async_setup(entry.entry_id)
+        setup = hass.async_create_task(hass.config_entries.async_setup(entry.entry_id))
+        await listening.wait()
         read_info.assert_not_awaited()
-        listener = api.add_connection_state_listener.call_args.args[0]
-        listener(False)
+        listeners = [
+            call.args[0] for call in api.add_connection_state_listener.call_args_list
+        ]
+        for listener in listeners:
+            listener(False)
         read_info.assert_not_awaited()
         api.connected = True
-        listener(True)
+        for listener in listeners:
+            listener(True)
+        assert await setup
         await started.wait()
-        listener(True)
+        for listener in listeners:
+            listener(True)
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=24))
         await hass.async_block_till_done()
         read_info.assert_awaited_once_with()
         assert await hass.config_entries.async_unload(entry.entry_id)
         assert cancelled.is_set()
-        api.add_connection_state_listener.return_value.assert_called_once_with()
+        assert api.add_connection_state_listener.return_value.call_count == 2
 
 
 @pytest.mark.usefixtures("setup_integration")

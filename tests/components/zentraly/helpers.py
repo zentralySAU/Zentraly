@@ -22,8 +22,11 @@ from zentraly import (
     ZentralyBinarySensorApi,
     ZentralyConnectionError,
     ZentralyDeviceInfo,
+    ZentralyNumberApi,
     ZentralyOutputType,
+    ZentralySelectApi,
     ZentralySensorApi,
+    ZentralySwitchApi,
 )
 
 from homeassistant.components.zentraly import create_device
@@ -184,13 +187,27 @@ async def async_check_platform_refresh_lifecycle(
     model: str,
     factory: Callable[[ZentralyDevice], list[Entity]],
 ) -> None:
-    """Recover after an initial failure, serialize refreshes and stop on unload."""
+    """Recover independent reads, coalesce refreshes, and clean up on unload."""
     device_id = f"{model}0100000001"
     api = ZentralyApi("192.168.1.42", 80, "password", device_id)
     api._set_connected(True)
     device = create_device(api, device_id, "aabbccddeeff")
     device.set_output_type(ZentralyOutputType.OPENTHERM)
-    entity = factory(device)[0]
+    capability = factory(device)[0].translation_key
+    api_type = {
+        "sensor": ZentralySensorApi,
+        "binary_sensor": ZentralyBinarySensorApi,
+        "number": ZentralyNumberApi,
+        "select": ZentralySelectApi,
+        "switch": ZentralySwitchApi,
+    }[domain]
+    value = {
+        "sensor": 1.0,
+        "binary_sensor": True,
+        "number": 1.0,
+        "select": SelectOperationMode.MANUAL,
+        "switch": False,
+    }[domain]
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id=device_id,
@@ -205,8 +222,10 @@ async def async_check_platform_refresh_lifecycle(
     entry.add_to_hass(hass)
     with (
         patch("homeassistant.components.zentraly.ZentralyApi", return_value=api),
+        patch("homeassistant.components.zentraly.create_device", return_value=device),
         patch.object(api, "async_validate_password", return_value=device.mac),
         patch.object(api, "async_connect"),
+        patch.object(device.__class__, "async_refresh_dependencies"),
         patch(
             "homeassistant.components.zentraly.models.ZentralyDevice.async_get_device_info",
             return_value=ZentralyDeviceInfo(),
@@ -215,18 +234,21 @@ async def async_check_platform_refresh_lifecycle(
             "homeassistant.components.zentraly.get_device_platforms",
             return_value=[Platform(domain)],
         ),
-        patch(
-            f"homeassistant.components.zentraly.{domain}._create_{domain}_entities",
-            return_value=[entity],
+        patch.object(
+            api_type, "supports", side_effect=lambda cap: cap.value == capability
         ),
         patch.object(
-            entity, "async_update", side_effect=[ZentralyConnectionError(), None]
+            api_type,
+            f"async_get_{capability}",
+            side_effect=[ZentralyConnectionError(), value],
         ) as refresh,
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         assert entry.state is ConfigEntryState.LOADED
-        assert hass.states.get(entity.entity_id) is not None
+        states = hass.states.async_all(domain)
+        assert len(states) == 1
+        assert states[0].state == "unknown"
         refresh.assert_awaited_once_with()
         now = dt_util.utcnow()
         async_fire_time_changed(hass, now + timedelta(minutes=4))
@@ -235,16 +257,19 @@ async def async_check_platform_refresh_lifecycle(
         async_fire_time_changed(hass, now + timedelta(minutes=5))
         await hass.async_block_till_done(wait_background_tasks=True)
         assert refresh.await_count == 2
+        assert hass.states.get(states[0].entity_id).state != "unknown"
 
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def update() -> None:
+        async def update() -> object:
             started.set()
             await release.wait()
+            return value
 
         refresh.side_effect = update
         api._set_connected(False)
+        device.set_output_type(ZentralyOutputType.OPENTHERM)
         api._set_connected(True)
         await started.wait()
         try:
@@ -254,7 +279,7 @@ async def async_check_platform_refresh_lifecycle(
             assert refresh.await_count == 3
         finally:
             release.set()
-            await hass.async_block_till_done()
+            await hass.async_block_till_done(wait_background_tasks=True)
         assert await hass.config_entries.async_unload(entry.entry_id)
         async_fire_time_changed(hass, now + timedelta(minutes=15))
         await hass.async_block_till_done(wait_background_tasks=True)

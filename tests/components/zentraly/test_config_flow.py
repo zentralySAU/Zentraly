@@ -40,6 +40,20 @@ type StartChildFlow = Callable[
 ]
 
 
+async def _async_start_child_setup(
+    hass: HomeAssistant,
+) -> config_entries.ConfigFlowResult:
+    """Choose the existing child path from the shared setup menu."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert result["type"] is FlowResultType.MENU
+    assert result["menu_options"] == ["manual", "parent"]
+    return await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input={"next_step_id": "parent"}
+    )
+
+
 @pytest.mark.parametrize(
     ("error", "key"),
     [
@@ -71,7 +85,7 @@ async def test_reauth_recovery(
         side_effect=[error(), MAC],
     ):
         result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {CONF_PASSWORD: "new-password"}
+            result["flow_id"], {CONF_PASSWORD: "DEF456"}
         )
         assert result["errors"] == {"base": key}
         assert entry.data == original
@@ -79,12 +93,12 @@ async def test_reauth_recovery(
             hass.config_entries, "async_reload", return_value=True
         ) as reload:
             result = await hass.config_entries.flow.async_configure(
-                result["flow_id"], {CONF_PASSWORD: "new-password"}
+                result["flow_id"], {CONF_PASSWORD: "DEF456"}
             )
             await hass.async_block_till_done()
         reload.assert_awaited_once_with(entry.entry_id)
     assert result["reason"] == "reauth_successful"
-    assert entry.data == original | {CONF_PASSWORD: "new-password"}
+    assert entry.data == original | {CONF_PASSWORD: "DEF456"}
     assert entry.unique_id == DEVICE_ID
     assert entry.subentries == children
 
@@ -100,7 +114,7 @@ async def test_reauth_wrong_device(hass: HomeAssistant) -> None:
         return_value="001122334455",
     ):
         result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {CONF_PASSWORD: "new-password"}
+            result["flow_id"], {CONF_PASSWORD: "DEF456"}
         )
     assert result["reason"] == "wrong_device"
     assert entry.data == original
@@ -109,8 +123,8 @@ async def test_reauth_wrong_device(hass: HomeAssistant) -> None:
 @pytest.mark.parametrize(
     "password",
     [
-        pytest.param("new-password", id="changed"),
-        pytest.param("test-password", id="unchanged"),
+        pytest.param("DEF456", id="changed"),
+        pytest.param("ABC123", id="unchanged"),
     ],
 )
 async def test_reauth_with_reload_listener(hass: HomeAssistant, password: str) -> None:
@@ -149,7 +163,7 @@ MAC = "dcda0c58c8d8"
 CHILD_MAC = "1020ba12316c"
 ZTEIM_MAC = "aabbccddeeff"
 
-PASSWORD = "test-password"
+PASSWORD = "ABC123"
 
 
 def _zeroconf_info(
@@ -281,7 +295,7 @@ async def test_invalid_auth_recovery(
     ):
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"],
-            user_input={CONF_PASSWORD: "wrong-password"},
+            user_input={CONF_PASSWORD: "BAD123"},
         )
 
     assert result["type"] is FlowResultType.FORM
@@ -420,10 +434,7 @@ async def test_user_setup_without_discoveries(
 ) -> None:
     """Explain when there are no configured parent devices."""
 
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN,
-        context={"source": config_entries.SOURCE_USER},
-    )
+    result = await _async_start_child_setup(hass)
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "no_parents_configured"
@@ -438,10 +449,7 @@ async def test_user_setup_with_pending_discovery(hass: HomeAssistant) -> None:
     )
     assert discovery["type"] is FlowResultType.FORM
 
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN,
-        context={"source": config_entries.SOURCE_USER},
-    )
+    result = await _async_start_child_setup(hass)
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "no_parents_configured"
     assert hass.config_entries.flow.async_get(discovery["flow_id"])
@@ -1102,11 +1110,8 @@ async def test_add_child_from_integration_picker(hass: HomeAssistant) -> None:
         data={CONF_DEVICE_ID: ZTEIM_DEVICE_ID},
     )
     unsupported.add_to_hass(hass)
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN,
-        context={"source": config_entries.SOURCE_USER},
-    )
-    assert result["step_id"] == "user"
+    result = await _async_start_child_setup(hass)
+    assert result["step_id"] == "parent"
     parent_selector = result["data_schema"].schema["parent"]
     assert {
         option["value"]: option["label"] for option in parent_selector.config["options"]
@@ -1142,9 +1147,7 @@ async def test_add_child_from_integration_picker(hass: HomeAssistant) -> None:
 async def test_no_configured_parent(hass: HomeAssistant, data: dict[str, str]) -> None:
     """Non-parent entries do not count as installed parents."""
     MockConfigEntry(domain=DOMAIN, data=data).add_to_hass(hass)
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": config_entries.SOURCE_USER}
-    )
+    result = await _async_start_child_setup(hass)
     assert result["reason"] == "no_parents_configured"
 
 
@@ -1152,9 +1155,7 @@ async def test_no_available_parent(hass: HomeAssistant) -> None:
     """A configured but unloaded parent cannot accept a child."""
     parent = _parent_entry(state=config_entries.ConfigEntryState.NOT_LOADED)
     parent.add_to_hass(hass)
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": config_entries.SOURCE_USER}
-    )
+    result = await _async_start_child_setup(hass)
     assert result["reason"] == "no_available_parents"
 
 
@@ -1169,9 +1170,7 @@ async def test_parent_selection_recovery(hass: HomeAssistant) -> None:
         data={CONF_DEVICE_ID: "ZTTIN0100000999"},
     )
     other.add_to_hass(hass)
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": config_entries.SOURCE_USER}
-    )
+    result = await _async_start_child_setup(hass)
     hass.config_entries.async_update_entry(
         parent, data={CONF_DEVICE_ID: ZTEIM_DEVICE_ID}
     )
@@ -1209,9 +1208,7 @@ async def test_picker_child_validation_recovery(hass: HomeAssistant) -> None:
             )
         )
     )
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": config_entries.SOURCE_USER}
-    )
+    result = await _async_start_child_setup(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {"parent": parent.entry_id}
     )
@@ -1257,9 +1254,7 @@ async def test_unlimited_gateway_accepts_multiple_children(
     parent.runtime_data = SimpleNamespace(
         api=SimpleNamespace(async_validate_child_device=validate)
     )
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": config_entries.SOURCE_USER}
-    )
+    result = await _async_start_child_setup(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {"parent": parent.entry_id}
     )
@@ -1284,9 +1279,7 @@ async def test_gateway_child_with_64_bit_address(hass: HomeAssistant, mac: str) 
     parent.runtime_data = SimpleNamespace(
         api=SimpleNamespace(async_validate_child_device=validate)
     )
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": config_entries.SOURCE_USER}
-    )
+    result = await _async_start_child_setup(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {"parent": parent.entry_id}
     )
@@ -1304,9 +1297,7 @@ async def test_picker_parent_removed(hass: HomeAssistant) -> None:
     """Removing the selected parent invalidates the child form."""
     parent = _parent_entry()
     parent.add_to_hass(hass)
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": config_entries.SOURCE_USER}
-    )
+    result = await _async_start_child_setup(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {"parent": parent.entry_id}
     )
@@ -1322,9 +1313,7 @@ async def test_picker_parent_changes(hass: HomeAssistant) -> None:
     """Recheck eligibility when submitting an open child form."""
     parent = _parent_entry()
     parent.add_to_hass(hass)
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": config_entries.SOURCE_USER}
-    )
+    result = await _async_start_child_setup(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {"parent": parent.entry_id}
     )
@@ -1395,9 +1384,7 @@ def start_child_flow(
         manager: ChildFlowManager
         if request.param == "picker":
             manager = hass.config_entries.flow
-            result = await manager.async_init(
-                DOMAIN, context={"source": config_entries.SOURCE_USER}
-            )
+            result = await _async_start_child_setup(hass)
             result = await manager.async_configure(
                 result["flow_id"], {"parent": entry.entry_id}
             )

@@ -1,10 +1,11 @@
 """Tests for Zentraly device setup."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from collections.abc import Generator
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
-from zentraly import DeviceModel
+from zentraly import DeviceModel, ZentralyDeviceInfo
 
 from homeassistant.components.zentraly.const import DOMAIN
 from homeassistant.components.zentraly.platforms import get_device_platforms
@@ -24,6 +25,27 @@ from .test_init import (
     _parent_entry,
     _zteim_entry,
 )
+
+
+@pytest.fixture(autouse=True)
+def device_transport() -> Generator[None]:
+    """Keep registry tests independent of transport readiness and optional data."""
+    with (
+        patch(
+            "homeassistant.components.zentraly.models.ZentralyDevice.connected",
+            new_callable=PropertyMock,
+            return_value=True,
+        ),
+        patch(
+            "homeassistant.components.zentraly.models.ZentralyDevice.async_execute_command",
+            return_value=None,
+        ),
+        patch(
+            "homeassistant.components.zentraly.models.ZentralyDevice.async_get_device_info",
+            return_value=ZentralyDeviceInfo(),
+        ),
+    ):
+        yield
 
 
 @pytest.mark.usefixtures("mock_device_info")
@@ -392,7 +414,7 @@ async def test_setup_zteim_device(
 async def test_setup_unexpected_mac(
     hass: HomeAssistant,
 ) -> None:
-    """Test setup retries when the discovered MAC does not match."""
+    """A confirmed identity mismatch stops setup without retrying."""
 
     entry = _parent_entry()
     entry.add_to_hass(hass)
@@ -413,7 +435,7 @@ async def test_setup_unexpected_mac(
         )
 
     assert result is False
-    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.state is ConfigEntryState.SETUP_ERROR
 
     mock_connect.assert_not_awaited()
 

@@ -312,54 +312,6 @@ async def test_periodic_refresh_during_reconnect(
 
 
 @pytest.mark.usefixtures("setup_integration")
-@pytest.mark.parametrize(
-    "error",
-    [
-        pytest.param(ZentralyConnectionError, id="failure"),
-        pytest.param(asyncio.CancelledError, id="cancelled"),
-    ],
-)
-async def test_failed_refresh_cleans_up_reads(
-    hass: HomeAssistant,
-    mock_climate_api: MagicMock,
-    error: type[BaseException],
-    connection_state: Callable[[bool], None],
-) -> None:
-    """Failed or cancelled reads clean up their siblings and allow a later refresh."""
-    started = asyncio.Event()
-    cleaned_up = asyncio.Event()
-    release = asyncio.Event()
-
-    async def failing_read() -> float:
-        await started.wait()
-        raise error()
-
-    async def pending_read() -> float:
-        started.set()
-        try:
-            await release.wait()
-        finally:
-            await asyncio.sleep(0)
-            cleaned_up.set()
-        return 21.0
-
-    mock_climate_api.async_get_current_temperature.side_effect = failing_read
-    mock_climate_api.async_get_target_temperature.side_effect = pending_read
-    try:
-        connection_state(True)
-        await hass.async_block_till_done()
-        assert cleaned_up.is_set()
-    finally:
-        release.set()
-        await hass.async_block_till_done()
-    mock_climate_api.async_get_current_temperature.side_effect = None
-    mock_climate_api.async_get_target_temperature.side_effect = None
-    connection_state(True)
-    await hass.async_block_till_done()
-    assert hass.states.get(ENTITY_ID).attributes[ATTR_TEMPERATURE] == 21.0
-
-
-@pytest.mark.usefixtures("setup_integration")
 async def test_unload(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
@@ -921,3 +873,236 @@ async def test_platform_without_other_platforms(
 ) -> None:
     """This platform obtains its own prerequisites without any other platform."""
     assert hass.states.get(independent_platform).state == "heat"
+
+
+@pytest.mark.usefixtures("setup_integration")
+@pytest.mark.parametrize("mock_config_entry", [True], indirect=True)
+async def test_cancelled_read_cleans_up_siblings(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_climate_api: MagicMock,
+    connection_state: Callable[[bool], None],
+) -> None:
+    """Cancellation cleans up siblings and allows recovery through reports or reads."""
+    started = asyncio.Event()
+    cleaned_up = asyncio.Event()
+    release = asyncio.Event()
+
+    async def failing_read() -> float:
+        await started.wait()
+        raise asyncio.CancelledError
+
+    async def pending_read() -> float:
+        started.set()
+        try:
+            await release.wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned_up.set()
+        return 21.0
+
+    mock_climate_api.async_get_current_temperature.side_effect = failing_read
+    mock_climate_api.async_get_target_temperature.side_effect = pending_read
+    try:
+        connection_state(True)
+        await hass.async_block_till_done()
+        assert cleaned_up.is_set()
+    finally:
+        release.set()
+        await hass.async_block_till_done()
+    mock_climate_api.add_state_listener.call_args.args[0](
+        {ClimateCapability.LOCAL_TEMPERATURE: 22.0}
+    )
+    assert hass.states.get(ENTITY_ID).state == HVACMode.HEAT
+    assert hass.states.get(ENTITY_ID).attributes[ATTR_CURRENT_TEMPERATURE] == 22.0
+    mock_climate_api.async_get_current_temperature.side_effect = None
+    mock_climate_api.async_get_target_temperature.side_effect = None
+    connection_state(True)
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY_ID).attributes[ATTR_TEMPERATURE] == 21.0
+
+
+@pytest.mark.usefixtures("setup_integration")
+async def test_partial_reports_do_not_postpone_polling(
+    hass: HomeAssistant, mock_climate_api: MagicMock
+) -> None:
+    """Reports for one field cannot starve fallback reads of other fields."""
+    mock_climate_api.async_get_target_temperature.reset_mock()
+    mock_climate_api.async_get_target_temperature.return_value = 23.0
+    now = dt_util.utcnow()
+    for minute in range(1, 5):
+        async_fire_time_changed(hass, now + timedelta(minutes=minute))
+        mock_climate_api.add_state_listener.call_args.args[0](
+            {ClimateCapability.LOCAL_TEMPERATURE: 20.0}
+        )
+        await hass.async_block_till_done()
+    mock_climate_api.async_get_target_temperature.assert_not_awaited()
+    assert hass.states.get(ENTITY_ID).attributes[ATTR_TEMPERATURE] == 21.0
+    async_fire_time_changed(hass, now + timedelta(minutes=5))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    mock_climate_api.async_get_target_temperature.assert_awaited_once_with()
+    assert hass.states.get(ENTITY_ID).attributes[ATTR_TEMPERATURE] == 23.0
+
+
+@pytest.mark.usefixtures("setup_integration")
+async def test_partial_read_failure_preserves_other_fields(
+    hass: HomeAssistant,
+    mock_climate_api: MagicMock,
+    connection_state: Callable[[bool], None],
+) -> None:
+    """A failed command lets a delayed independent reading finish."""
+
+    async def read_target_temperature() -> float:
+        await asyncio.sleep(0.01)
+        return 23.0
+
+    mock_climate_api.async_get_current_temperature.side_effect = ZentralyConnectionError
+    mock_climate_api.async_get_target_temperature.side_effect = read_target_temperature
+    connection_state(True)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    state = hass.states.get(ENTITY_ID)
+    assert state.state == HVACMode.HEAT
+    assert state.attributes[ATTR_CURRENT_TEMPERATURE] == 19.0
+    assert state.attributes[ATTR_TEMPERATURE] == 23.0
+
+
+@pytest.mark.usefixtures("setup_integration")
+async def test_partial_report_preserves_confirmed_action(
+    hass: HomeAssistant, mock_climate_api: MagicMock
+) -> None:
+    """An unrelated report cannot restore cached values from before an action."""
+    await hass.services.async_call(
+        "climate",
+        "set_temperature",
+        {ATTR_ENTITY_ID: ENTITY_ID, ATTR_TEMPERATURE: 23.0},
+        blocking=True,
+    )
+    mock_climate_api.add_state_listener.call_args.args[0](
+        {ClimateCapability.HUMIDITY: 60.0}
+    )
+    state = hass.states.get(ENTITY_ID)
+    assert state.attributes[ATTR_TEMPERATURE] == 23.0
+    assert state.attributes[ATTR_CURRENT_HUMIDITY] == 60.0
+
+
+@pytest.mark.usefixtures("setup_integration")
+async def test_unload_cancels_pending_state_reads(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_climate_api: MagicMock,
+    connection_state: Callable[[bool], None],
+) -> None:
+    """Entry unload cancels and awaits state reads owned by the coordinator."""
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def read() -> float:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+        return 19.0
+
+    mock_climate_api.async_get_current_temperature.side_effect = read
+    connection_state(True)
+    await started.wait()
+    assert await hass.config_entries.async_unload(mock_config_entry.entry_id)
+    assert cancelled.is_set()
+
+
+@pytest.mark.usefixtures("setup_integration")
+@pytest.mark.parametrize("mock_config_entry", [False, True], indirect=True)
+async def test_cancelled_refresh_does_not_reuse_a_completed_read(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_climate_api: MagicMock,
+) -> None:
+    """A surviving refresh publishes recovery even with periodic polling disabled."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read() -> float:
+        started.set()
+        await release.wait()
+        return 20.0
+
+    mock_climate_api.async_get_current_temperature.reset_mock()
+    mock_climate_api.async_get_current_temperature.side_effect = read
+    refresh = hass.async_create_task(async_update_entity(hass, ENTITY_ID))
+    await started.wait()
+    refresh.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await refresh
+    release.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(ENTITY_ID).state == HVACMode.HEAT
+    assert hass.states.get(ENTITY_ID).attributes[ATTR_CURRENT_TEMPERATURE] == 20.0
+    await async_update_entity(hass, ENTITY_ID)
+    assert mock_climate_api.async_get_current_temperature.await_count == 2
+    assert hass.states.get(ENTITY_ID).attributes[ATTR_CURRENT_TEMPERATURE] == 20.0
+
+
+@pytest.mark.usefixtures("setup_integration")
+async def test_overlapping_public_refreshes_share_reads(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_climate_api: MagicMock,
+) -> None:
+    """Concurrent public refresh callers share the entire HA refresh cycle."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read() -> float:
+        started.set()
+        await release.wait()
+        return 20.0
+
+    mock_climate_api.async_get_current_temperature.reset_mock()
+    mock_climate_api.async_get_current_temperature.side_effect = read
+    coordinator = mock_config_entry.runtime_data.device.coordinator
+    # This regression requires concurrent public calls rather than timer polling.
+    # pylint: disable-next=home-assistant-tests-coordinator-async-refresh
+    first = hass.async_create_task(coordinator.async_refresh())
+    # pylint: disable-next=home-assistant-tests-coordinator-async-refresh
+    second = hass.async_create_task(coordinator.async_refresh())
+    await started.wait()
+    release.set()
+    await asyncio.gather(first, second)
+    mock_climate_api.async_get_current_temperature.assert_awaited_once_with()
+    assert hass.states.get(ENTITY_ID).attributes[ATTR_CURRENT_TEMPERATURE] == 20.0
+
+
+@pytest.mark.usefixtures("setup_integration")
+@pytest.mark.parametrize("mock_config_entry", [True], indirect=True)
+async def test_reconnect_after_synchronously_completed_refresh(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_climate_api: MagicMock,
+    connection_state: Callable[[bool], None],
+) -> None:
+    """Reconnection starts fresh reads before the old completion callback runs."""
+    release = asyncio.Event()
+
+    async def read() -> float:
+        await release.wait()
+        return 20.0
+
+    mock_climate_api.async_get_current_temperature.reset_mock()
+    mock_climate_api.async_get_current_temperature.side_effect = read
+    connection_state(False)
+    await async_update_entity(hass, ENTITY_ID)
+    mock_climate_api.async_get_current_temperature.assert_not_awaited()
+    connection_state(True)
+    mock_climate_api.async_get_current_temperature.assert_awaited_once_with()
+    await asyncio.sleep(0)
+    coordinator = mock_config_entry.runtime_data.device.coordinator
+    # Exercise coalescing after the previous refresh's deferred completion callback.
+    # pylint: disable-next=home-assistant-tests-coordinator-async-refresh
+    refresh = hass.async_create_task(coordinator.async_refresh())
+    release.set()
+    await refresh
+    await hass.async_block_till_done(wait_background_tasks=True)
+    mock_climate_api.async_get_current_temperature.assert_awaited_once_with()
+    assert hass.states.get(ENTITY_ID).state == HVACMode.HEAT
+    assert hass.states.get(ENTITY_ID).attributes[ATTR_CURRENT_TEMPERATURE] == 20.0

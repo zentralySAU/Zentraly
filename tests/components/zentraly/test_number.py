@@ -109,6 +109,7 @@ def number_api() -> MagicMock:
 def timer(hass: HomeAssistant, number_api: MagicMock) -> Generator[ZentralyNumber]:
     """Return a timer entity with state publishing isolated from platform setup."""
     device = MagicMock(spec=ZentralyDevice)
+    device.coordinator = None
     device.device_id = "ZTEIM0100000001"
     device.connected = True
     entity = ZentralyNumber(
